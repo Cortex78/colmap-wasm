@@ -336,7 +336,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
 `;
 
 /** Centre pairs that share a track, and the observation pairs that couple them. */
-function buildStructure(p: PositioningProblem) {
+export function buildStructure(p: PositioningProblem) {
   const nc = p.centers.length / 3, np = p.points.length / 3, no = p.scales.length;
   const csrBy = (key: Uint32Array, n: number) => {
     const out = new Uint32Array(n + 1 + no);
@@ -348,32 +348,40 @@ function buildStructure(p: PositioningProblem) {
   };
   const csrPt = csrBy(p.obsPoint, np), csrCam = csrBy(p.obsCenter, nc);
   // Ordered observation pairs (a, b) of one track with centre(a) <= centre(b); all orders when equal.
-  const pairId = new Int32Array(nc * nc).fill(-1);
-  const pairCams: number[] = [];
-  const counts: number[] = [];
-  const visit = (cb: (pid: number, a: number, b: number) => void) => {
-    for (let j = 0; j < np; j++) {
-      const s0 = csrPt[j], s1 = csrPt[j + 1];
-      for (let ta = s0; ta < s1; ta++) {
-        const a = csrPt[np + 1 + ta], ia = p.obsCenter[a];
-        for (let tb = s0; tb < s1; tb++) {
-          const b = csrPt[np + 1 + tb], ib = p.obsCenter[b];
-          if (ia > ib) continue;
-          let pid = pairId[ia * nc + ib];
-          if (pid < 0) { pid = pairId[ia * nc + ib] = counts.length; counts.push(0); pairCams.push(ia, ib); }
-          cb(pid, a, b);
-        }
+  // Two passes over the tracks (count, then fill), with pair ids in order of first appearance.
+  const pairId = new Int32Array(nc * nc).fill(-1), counts = new Uint32Array(nc * nc), pairCams = new Uint32Array(2 * nc * nc);
+  const obsC = p.obsCenter, off = np + 1;
+  let npairs = 0, total = 0;
+  for (let j = 0; j < np; j++) {
+    const s0 = csrPt[j], s1 = csrPt[j + 1];
+    for (let ta = s0; ta < s1; ta++) {
+      const ia = obsC[csrPt[off + ta]], row = ia * nc;
+      for (let tb = s0; tb < s1; tb++) {
+        const ib = obsC[csrPt[off + tb]];
+        if (ia > ib) continue;
+        let pid = pairId[row + ib];
+        if (pid < 0) { pid = pairId[row + ib] = npairs; pairCams[2 * npairs] = ia; pairCams[2 * npairs + 1] = ib; npairs++; }
+        counts[pid]++; total++;
       }
     }
-  };
-  visit((pid) => counts[pid]++);
-  const npairs = counts.length;
-  const pairs = new Uint32Array(2 * npairs + npairs + 1 + 2 * counts.reduce((s, v) => s + v, 0));
-  pairs.set(pairCams, 0);
+  }
+  const pairs = new Uint32Array(3 * npairs + 1 + 2 * total);
+  pairs.set(pairCams.subarray(0, 2 * npairs), 0);
   const starts = 2 * npairs, entries = starts + npairs + 1;
   for (let q = 0; q < npairs; q++) pairs[starts + q + 1] = pairs[starts + q] + counts[q];
-  const fill = Array.from(pairs.subarray(starts, starts + npairs));
-  visit((pid, a, b) => { const t = fill[pid]++; pairs[entries + 2 * t] = a; pairs[entries + 2 * t + 1] = b; });
+  const fill = pairs.slice(starts, starts + npairs);
+  for (let j = 0; j < np; j++) {
+    const s0 = csrPt[j], s1 = csrPt[j + 1];
+    for (let ta = s0; ta < s1; ta++) {
+      const a = csrPt[off + ta], ia = obsC[a], row = ia * nc;
+      for (let tb = s0; tb < s1; tb++) {
+        const b = csrPt[off + tb], ib = obsC[b];
+        if (ia > ib) continue;
+        const t = fill[pairId[row + ib]]++;
+        pairs[entries + 2 * t] = a; pairs[entries + 2 * t + 1] = b;
+      }
+    }
+  }
   return { csrPt, csrCam, pairs, npairs, entries: (pairs.length - entries) / 2 };
 }
 

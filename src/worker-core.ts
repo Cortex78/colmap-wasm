@@ -137,6 +137,7 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
     (req.options ?? []).forEach((v, key) => check(m, m._cw_map_option(key, v)));
     positioningMode = req.options?.[8] ?? 0;
     if (positioningMode > 0) warmPositioning?.();
+    if ((req.options?.[9] ?? 0) > 0) warmPairs?.(req.options![9]);
     // A Promise in the JSPI builds, which can wait on an external positioning solver.
     const registered = check(m, await m._cw_map_run(req.seed));
     post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
@@ -164,20 +165,32 @@ export type PositioningSolver = (m: ColmapModule, descriptor: number, log: (line
 
 let positioningMode = 0;
 let warmPositioning: (() => void) | undefined;
+let warmPairs: ((workers: number) => void) | undefined;
+
+/** Estimates the two-view geometries of the pairs at a descriptor address (native/entry/web.cc); false declines. */
+export type PairSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void) => Promise<boolean>;
 
 /**
  * Serves requests on this worker with the given build of COLMAP; on the JSPI builds,
  * `positioningSolver` is offered global positioning when the request enables it, and `warm` is
  * called when such a request arrives (to prepare the solver while COLMAP verifies the matches).
  */
-export function serve(createModule: CreateModule, positioningSolver?: PositioningSolver, warm?: () => void) {
+export function serve(
+  createModule: CreateModule, positioningSolver?: PositioningSolver, warm?: () => void,
+  pairs?: { solve: PairSolver; warm: (workers: number) => void },
+) {
   warmPositioning = warm;
+  warmPairs = pairs?.warm;
   let instance: ColmapModule | null = null;
   const module: Promise<ColmapModule> = createModule({
     positioningSolver:
       positioningSolver &&
       (async (descriptor: number) =>
         instance ? positioningSolver(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text }), positioningMode) : false),
+    pairSolver:
+      pairs &&
+      (async (descriptor: number) =>
+        instance ? pairs.solve(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text })) : false),
     print: (s) => forwardLogs && post({ kind: "log", text: s }),
     // glog lines: "I20261019 07:45:00.123 1 file.cc:123] text"
     printErr: (s) => forwardLogs && post({ kind: "log", text: s.replace(/^[IWEF]\d{8} [\d:.]+\s+\d+ [^\]]+\] /, "") }),

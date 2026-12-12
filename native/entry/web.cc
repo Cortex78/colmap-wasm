@@ -76,7 +76,8 @@ enum MapOption : int {
   kNumThreads = 6,                    // threads for verification and the mapper (threaded builds)
   kPositioningSolver = 7,             // 1 SPARSE_SCHUR, 2 ITERATIVE_SCHUR, 3 CGNR, 4 SPARSE_NORMAL_CHOLESKY
   kPositioningExternal = 8,           // > 0: offer the positioning problem to Module.positioningSolver (JSPI builds)
-  kNumMapOptions = 9,
+  kPairWorkers = 9,                   // > 0: offer pairwise two-view estimation to Module.pairSolver (JSPI builds)
+  kNumMapOptions = 10,
 };
 
 double g_map_options[kNumMapOptions];
@@ -92,7 +93,183 @@ int Threads() {
   return g_map_options[kNumThreads] > 0 ? static_cast<int>(g_map_options[kNumThreads]) : fallback;
 }
 
+// --- two-view estimation in other workers: options, cameras and results as doubles, so that
+// another instance of this module (cw_two_view) computes exactly what this one would.
+constexpr int kTwoViewOptionValues = 24;
+constexpr int kCameraValues = 24;   // model, width, height, prior focal, number of params, params
+constexpr int kTwoViewResultValues = 48 + 2 * kCameraValues;
+
+void PackTwoViewOptions(const TwoViewGeometryOptions& o, double* v) {
+  const RANSACOptions& r = o.ransac_options;
+  const double values[kTwoViewOptionValues] = {
+      static_cast<double>(o.min_num_inliers), o.min_inlier_ratio, o.min_E_F_inlier_ratio, o.max_H_inlier_ratio,
+      o.watermark_min_inlier_ratio, o.watermark_border_size, static_cast<double>(o.detect_watermark),
+      static_cast<double>(o.multiple_ignore_watermark), o.watermark_detection_max_error,
+      static_cast<double>(o.filter_stationary_matches), o.stationary_matches_max_error,
+      static_cast<double>(o.force_H_use), static_cast<double>(o.use_degensac),
+      static_cast<double>(o.use_sampson_refinement), static_cast<double>(o.compute_relative_pose),
+      static_cast<double>(o.multiple_models), r.max_error, r.min_inlier_ratio, r.confidence,
+      r.dyn_num_trials_multiplier, static_cast<double>(r.min_num_trials), static_cast<double>(r.max_num_trials),
+      static_cast<double>(r.random_seed), static_cast<double>(r.num_threads)};
+  std::copy(std::begin(values), std::end(values), v);
+}
+
+TwoViewGeometryOptions UnpackTwoViewOptions(const double* v) {
+  TwoViewGeometryOptions o;
+  o.min_num_inliers = static_cast<int>(v[0]);
+  o.min_inlier_ratio = v[1];
+  o.min_E_F_inlier_ratio = v[2];
+  o.max_H_inlier_ratio = v[3];
+  o.watermark_min_inlier_ratio = v[4];
+  o.watermark_border_size = v[5];
+  o.detect_watermark = v[6] != 0;
+  o.multiple_ignore_watermark = v[7] != 0;
+  o.watermark_detection_max_error = v[8];
+  o.filter_stationary_matches = v[9] != 0;
+  o.stationary_matches_max_error = v[10];
+  o.force_H_use = v[11] != 0;
+  o.use_degensac = v[12] != 0;
+  o.use_sampson_refinement = v[13] != 0;
+  o.compute_relative_pose = v[14] != 0;
+  o.multiple_models = v[15] != 0;
+  RANSACOptions& r = o.ransac_options;
+  r.max_error = v[16];
+  r.min_inlier_ratio = v[17];
+  r.confidence = v[18];
+  r.dyn_num_trials_multiplier = v[19];
+  r.min_num_trials = static_cast<int>(v[20]);
+  r.max_num_trials = static_cast<int>(v[21]);
+  r.random_seed = static_cast<int>(v[22]);
+  r.num_threads = static_cast<int>(v[23]);
+  return o;
+}
+
+void PackCamera(const Camera& c, double* v) {
+  THROW_CHECK_LE(c.params.size(), static_cast<size_t>(kCameraValues - 5));
+  std::fill(v, v + kCameraValues, 0.0);
+  v[0] = static_cast<double>(static_cast<int>(c.model_id));
+  v[1] = static_cast<double>(c.width);
+  v[2] = static_cast<double>(c.height);
+  v[3] = c.has_prior_focal_length ? 1 : 0;
+  v[4] = static_cast<double>(c.params.size());
+  std::copy(c.params.begin(), c.params.end(), v + 5);
+}
+
+Camera UnpackCamera(const double* v) {
+  Camera c;
+  c.model_id = static_cast<CameraModelId>(static_cast<int>(v[0]));
+  c.width = static_cast<size_t>(v[1]);
+  c.height = static_cast<size_t>(v[2]);
+  c.has_prior_focal_length = v[3] != 0;
+  c.params.assign(v + 5, v + 5 + static_cast<int>(v[4]));
+  return c;
+}
+
+// Result: config, number of inliers, presence flags (E, F, H, pose, camera1, camera2), E, F, H
+// (row-major), rotation (x, y, z, w), translation, triangulation angle, camera1, camera2.
+void PackTwoViewGeometry(const TwoViewGeometry& g, double* v, uint32_t* inliers) {
+  std::fill(v, v + kTwoViewResultValues, 0.0);
+  v[0] = g.config;
+  v[1] = static_cast<double>(g.inlier_matches.size());
+  const auto mat = [&](const std::optional<Eigen::Matrix3d>& m, int flag, int at) {
+    if (!m) return;
+    v[flag] = 1;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) v[at + 3 * r + c] = (*m)(r, c);
+  };
+  mat(g.E, 2, 8);
+  mat(g.F, 3, 17);
+  mat(g.H, 4, 26);
+  if (g.cam2_from_cam1) {
+    v[5] = 1;
+    const Eigen::Quaterniond q(g.cam2_from_cam1->rotation());
+    v[35] = q.x(); v[36] = q.y(); v[37] = q.z(); v[38] = q.w();
+    for (int k = 0; k < 3; ++k) v[39 + k] = g.cam2_from_cam1->translation()(k);
+  }
+  v[42] = g.tri_angle;
+  if (g.camera1) { v[6] = 1; PackCamera(*g.camera1, v + 48); }
+  if (g.camera2) { v[7] = 1; PackCamera(*g.camera2, v + 48 + kCameraValues); }
+  for (size_t i = 0; i < g.inlier_matches.size(); ++i) {
+    inliers[2 * i] = g.inlier_matches[i].point2D_idx1;
+    inliers[2 * i + 1] = g.inlier_matches[i].point2D_idx2;
+  }
+}
+
+TwoViewGeometry UnpackTwoViewGeometry(const double* v, const uint32_t* inliers) {
+  TwoViewGeometry g;
+  g.config = static_cast<int>(v[0]);
+  const auto mat = [&](int flag, int at) -> std::optional<Eigen::Matrix3d> {
+    if (v[flag] == 0) return std::nullopt;
+    Eigen::Matrix3d m;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) m(r, c) = v[at + 3 * r + c];
+    return m;
+  };
+  g.E = mat(2, 8);
+  g.F = mat(3, 17);
+  g.H = mat(4, 26);
+  if (v[5] != 0) {
+    g.cam2_from_cam1 = Rigid3d(Eigen::Quaterniond(v[38], v[35], v[36], v[37]), Eigen::Vector3d(v[39], v[40], v[41]));
+  }
+  g.tri_angle = v[42];
+  if (v[6] != 0) g.camera1 = UnpackCamera(v + 48);
+  if (v[7] != 0) g.camera2 = UnpackCamera(v + 48 + kCameraValues);
+  g.inlier_matches.resize(static_cast<size_t>(v[1]));
+  for (size_t i = 0; i < g.inlier_matches.size(); ++i) {
+    g.inlier_matches[i].point2D_idx1 = inliers[2 * i];
+    g.inlier_matches[i].point2D_idx2 = inliers[2 * i + 1];
+  }
+  return g;
+}
+
+TwoViewGeometry EstimateTwoView(bool calibrated, const Camera& camera1, const std::vector<Eigen::Vector2d>& points1,
+                                const Camera& camera2, const std::vector<Eigen::Vector2d>& points2,
+                                const FeatureMatches& matches, const TwoViewGeometryOptions& options) {
+  return calibrated ? EstimateCalibratedTwoViewGeometry(camera1, points1, camera2, points2, matches, options)
+                    : EstimateTwoViewGeometry(camera1, points1, camera2, points2, matches, options);
+}
+
 #ifdef COLMAP_WASM_JSPI
+// Offers pairwise two-view estimation to Module.pairSolver(descriptor), which runs it in other
+// workers (each with its own instance of this module, cw_two_view) while wasm is suspended. The
+// descriptor holds doubles: calibrated, tasks, then the addresses of the packed options, the
+// per-task camera pairs (2 × kCameraValues), the per-task records (points1, n1, points2, n2,
+// matches, number of matches, results, inliers), as addresses and counts.
+EM_ASYNC_JS(int, cw_pairs_js, (const double* desc), {
+  const solver = Module["pairSolver"];
+  if (!solver) return 0;
+  return (await solver(Number(desc))) ? 1 : 0;
+});
+
+bool EstimatePairsExternally(bool calibrated, const TwoViewGeometryOptions& options,
+                             std::vector<TwoViewEstimationTask>& tasks) {
+  if (g_map_options[kPairWorkers] <= 0 || tasks.empty()) return false;
+  const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
+  const size_t n = tasks.size();
+  std::vector<double> packed_options(kTwoViewOptionValues), cameras(2 * kCameraValues * n), records(8 * n);
+  std::vector<double> results(kTwoViewResultValues * n);
+  std::vector<std::vector<uint32_t>> inliers(n);
+  PackTwoViewOptions(options, packed_options.data());
+  for (size_t k = 0; k < n; ++k) {
+    const TwoViewEstimationTask& t = tasks[k];
+    PackCamera(*t.camera1, &cameras[2 * kCameraValues * k]);
+    PackCamera(*t.camera2, &cameras[2 * kCameraValues * k + kCameraValues]);
+    inliers[k].resize(2 * std::max<size_t>(1, t.matches.size()));
+    double* r = &records[8 * k];
+    r[0] = addr(t.points1->data()); r[1] = static_cast<double>(t.points1->size());
+    r[2] = addr(t.points2->data()); r[3] = static_cast<double>(t.points2->size());
+    r[4] = addr(t.matches.data()); r[5] = static_cast<double>(t.matches.size());
+    r[6] = addr(&results[kTwoViewResultValues * k]); r[7] = addr(inliers[k].data());
+  }
+  const double desc[6] = {calibrated ? 1.0 : 0.0, static_cast<double>(n), addr(packed_options.data()),
+                          addr(cameras.data()), addr(records.data()), g_map_options[kPairWorkers]};
+  if (cw_pairs_js(desc) != 1) return false;
+  for (size_t k = 0; k < n; ++k) {
+    tasks[k].geometry = UnpackTwoViewGeometry(&results[kTwoViewResultValues * k], inliers[k].data());
+  }
+  return true;
+}
+
 // Offers the positioning problem to Module.positioningSolver(descriptor) in the worker, suspending
 // wasm (JavaScript Promise Integration) while it runs; resolves to 1 if it solved the problem. The
 // descriptor holds doubles: centres, points, observations, fixed scale, Huber parameter, scale
@@ -236,6 +413,34 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
       // parallel on threaded builds; results are written in pair order afterwards.
       const auto all = g_db->ReadAllMatches();
       std::vector<TwoViewGeometry> tvgs(all.size());
+      bool external = false;
+#ifdef COLMAP_WASM_JSPI
+      {
+        // Pairs below the inlier minimum are degenerate without estimation, as below.
+        std::vector<TwoViewEstimationTask> tasks;
+        std::vector<size_t> task_pair;
+        for (size_t k = 0; k < all.size(); ++k) {
+          const auto& [pair_id, matches] = all[k];
+          if (matches.size() < static_cast<size_t>(geometry.min_num_inliers)) continue;
+          const auto [id1, id2] = PairIdToImagePair(pair_id);
+          TwoViewEstimationTask task;
+          task.camera1 = &g_camera;
+          task.camera2 = &g_camera;
+          task.points1 = &points.at(id1);
+          task.points2 = &points.at(id2);
+          task.matches = matches;
+          tasks.push_back(std::move(task));
+          task_pair.push_back(k);
+        }
+        if (EstimatePairsExternally(/*calibrated=*/false, geometry, tasks)) {
+          for (size_t k = 0; k < all.size(); ++k) {
+            if (all[k].second.size() < static_cast<size_t>(geometry.min_num_inliers)) tvgs[k].config = TwoViewGeometry::DEGENERATE;
+          }
+          for (size_t t = 0; t < tasks.size(); ++t) tvgs[task_pair[t]] = std::move(tasks[t].geometry);
+          external = true;
+        }
+      }
+#endif
       const auto verify = [&](size_t k) {
         const auto& [pair_id, matches] = all[k];
         const auto [id1, id2] = PairIdToImagePair(pair_id);
@@ -247,7 +452,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
         }
         tvgs[k] = std::move(tvg);
       };
-      {
+      if (!external) {
         ThreadPool pool(Threads());
         for (size_t k = 0; k < all.size(); ++k) pool.AddTask(verify, k);
         pool.Wait();
@@ -271,6 +476,9 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     ViewGraphCalibrationOptions calibration;
     calibration.random_seed = seed;
     calibration.solver_options.num_threads = Threads();
+#ifdef COLMAP_WASM_JSPI
+    calibration.external_two_view_estimator = EstimatePairsExternally;
+#endif
     if (!CalibrateViewGraph(calibration, g_db.get())) {
       std::fprintf(stderr, "[colmap] view graph calibration failed, continuing without it\n");
     }
@@ -338,6 +546,36 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     }
     return registered;
   });
+}
+
+/** Two-view geometry of one pair, as the mapping worker would estimate it (EstimatePairsExternally):
+ *  packed options and cameras, keypoints (x, y as f64), matches (index pairs); writes the packed
+ *  result (kTwoViewResultValues) and the inlier matches. Any build; no database. */
+EMSCRIPTEN_KEEPALIVE int cw_two_view(int calibrated, const double* options, const double* cameras,
+                                     const double* points1, int n1, const double* points2, int n2,
+                                     const uint32_t* matches, int num_matches, double* result, uint32_t* inliers) {
+  return Guard([&] {
+    InitLogging();
+    const auto points = [](const double* xy, int n) {
+      std::vector<Eigen::Vector2d> p(n);
+      for (int i = 0; i < n; ++i) p[i] = {xy[2 * i], xy[2 * i + 1]};
+      return p;
+    };
+    FeatureMatches m(num_matches);
+    for (int i = 0; i < num_matches; ++i) {
+      m[i].point2D_idx1 = matches[2 * i];
+      m[i].point2D_idx2 = matches[2 * i + 1];
+    }
+    const TwoViewGeometry g = EstimateTwoView(calibrated != 0, UnpackCamera(cameras), points(points1, n1),
+                                              UnpackCamera(cameras + kCameraValues), points(points2, n2), m,
+                                              UnpackTwoViewOptions(options));
+    PackTwoViewGeometry(g, result, inliers);
+    return 0;
+  });
+}
+
+EMSCRIPTEN_KEEPALIVE int cw_two_view_sizes(int which) {
+  return which == 0 ? kTwoViewOptionValues : which == 1 ? kCameraValues : kTwoViewResultValues;
 }
 
 EMSCRIPTEN_KEEPALIVE const double* cw_res_camera() { return g_camera_params; }

@@ -167,6 +167,12 @@ export interface MapOptions {
    * compared ("check", slow; for tests).
    */
   centreSolve?: "gpu" | "cpu" | "check";
+  /**
+   * `-jspi` builds: workers for geometric verification and the relative poses of view-graph
+   * calibration (each pair in its own wasm32 instance; the same results as in the mapping worker).
+   * "auto": the cores less two, at most 12; 0 keeps them in the mapping worker.
+   */
+  pairWorkers?: number | "auto";
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -178,6 +184,12 @@ export interface MapOptions {
  * `global_mapper`). All images share one SIMPLE_PINHOLE camera, so they must
  * have the same size.
  */
+function pairWorkerCount(n: number | "auto" | undefined) {
+  if (typeof n === "number") return Math.max(0, Math.floor(n));
+  const cores = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+  return Math.max(1, Math.min(12, cores - 2));
+}
+
 export async function reconstruct(
   names: string[],
   features: Features[],
@@ -199,6 +211,7 @@ export async function reconstruct(
     options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations,
     options.positioningOrdering ? 1 : 0, options.verbose ? 1 : 0, options.threads, solver,
     options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
+    variant.endsWith("-jspi") ? pairWorkerCount(options.pairWorkers) : 0,
   ].map((v) => v ?? 0);
   let r: MapMessage;
   try {
@@ -276,10 +289,10 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve } = options;
+  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers } = options;
   const reconstruction = await reconstruct(names, features, matches, {
     seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
-    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, onLog: options.onLog, signal,
+    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, onLog: options.onLog, signal,
   });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };

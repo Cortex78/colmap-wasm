@@ -1,0 +1,83 @@
+diff --git a/src/colmap/estimators/view_graph_calibration.cc b/src/colmap/estimators/view_graph_calibration.cc
+index 5bcd42d..6b7a6bb 100644
+--- a/src/colmap/estimators/view_graph_calibration.cc
++++ b/src/colmap/estimators/view_graph_calibration.cc
+@@ -171,6 +171,26 @@ void ReestimateRelativePoses(
+     image_points[image_id] = std::move(points);
+   }
+ 
++  if (options.external_two_view_estimator) {
++    std::vector<TwoViewEstimationTask> tasks(pairs.size());
++    for (size_t i = 0; i < pairs.size(); ++i) {
++      const auto [image_id1, image_id2] = PairIdToImagePair(pairs[i].first);
++      TwoViewEstimationTask& task = tasks[i];
++      task.camera1 = image_id_to_camera.at(image_id1);
++      task.camera2 = image_id_to_camera.at(image_id2);
++      task.points1 = &image_points.at(image_id1);
++      task.points2 = &image_points.at(image_id2);
++      task.matches = database->ReadMatches(image_id1, image_id2);
++    }
++    if (options.external_two_view_estimator(
++            /*calibrated=*/true, two_view_options, tasks)) {
++      for (size_t i = 0; i < pairs.size(); ++i) {
++        pairs[i].second = std::move(tasks[i].geometry);
++      }
++      return;
++    }
++  }
++
+   // Parallel estimation with mutex-protected database access for matches.
+   std::mutex database_mutex;
+   ThreadPool thread_pool(options.solver_options.num_threads);
+diff --git a/src/colmap/estimators/view_graph_calibration.h b/src/colmap/estimators/view_graph_calibration.h
+index 4a76e1f..ac86206 100644
+--- a/src/colmap/estimators/view_graph_calibration.h
++++ b/src/colmap/estimators/view_graph_calibration.h
+@@ -29,14 +29,36 @@
+ 
+ #pragma once
+ 
++#include "colmap/estimators/two_view_geometry.h"
+ #include "colmap/scene/database.h"
+ 
++#include <functional>
+ #include <memory>
++#include <vector>
+ 
+ #include <ceres/ceres.h>
+ 
+ namespace colmap {
+ 
++// One pair for an external two-view estimator: its cameras and keypoints (owned by
++// the caller) and matches; the estimator writes `geometry`.
++struct TwoViewEstimationTask {
++  const Camera* camera1 = nullptr;
++  const std::vector<Eigen::Vector2d>* points1 = nullptr;
++  const Camera* camera2 = nullptr;
++  const std::vector<Eigen::Vector2d>* points2 = nullptr;
++  FeatureMatches matches;
++  TwoViewGeometry geometry;
++};
++
++// Estimates every task's geometry as EstimateCalibratedTwoViewGeometry (when
++// `calibrated`) or EstimateTwoViewGeometry would with `options`, for instance in
++// other processes; returns false to decline, leaving the tasks to the caller.
++using TwoViewEstimator = std::function<bool(
++    bool calibrated,
++    const TwoViewGeometryOptions& options,
++    std::vector<TwoViewEstimationTask>& tasks)>;
++
+ struct ViewGraphCalibrationOptions {
+   // Random seed for RANSAC-based estimation (-1 for random).
+   int random_seed = -1;
+@@ -77,6 +99,10 @@ struct ViewGraphCalibrationOptions {
+     solver_options.function_tolerance = 1e-5;
+   }
+ 
++  // Estimator for the re-estimation of relative poses in place of the thread
++  // pool, when set.
++  TwoViewEstimator external_two_view_estimator;
++
+   // Create loss function for given options.
+   std::unique_ptr<ceres::LossFunction> CreateLossFunction() const;
+ };

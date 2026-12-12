@@ -98,6 +98,10 @@ for (const types of new Set(["colmap.d.mts", "colmap64.d.mts", `${name}.d.mts`])
   _cw_res_tracks_size(): number;
   _cw_res_tracks(): number;
   _cw_map_end(): void;
+  /** Two-view geometry of one pair from packed options, cameras, keypoints and matches (native/entry/web.cc). */
+  _cw_two_view(calibrated: number, options: number, cameras: number, points1: number, n1: number, points2: number, n2: number, matches: number, numMatches: number, result: number, inliers: number): number;
+  /** Packed sizes: 0 options, 1 camera, 2 result (doubles). */
+  _cw_two_view_sizes(which: number): number;
   UTF8ToString(ptr: number): string;
   stringToNewUTF8(s: string): number;
 }
@@ -108,6 +112,8 @@ export default function createModule(options?: {
   locateFile?: (path: string, prefix: string) => string;
   /** JSPI builds: solves the positioning problem at a descriptor address (native/entry/web.cc). */
   positioningSolver?: (descriptor: number) => Promise<boolean>;
+  /** JSPI builds: estimates the two-view geometries of the pairs at a descriptor address (native/entry/web.cc). */
+  pairSolver?: (descriptor: number) => Promise<boolean>;
 }): Promise<ColmapModule>;
 `,
 );

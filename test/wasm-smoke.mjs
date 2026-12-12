@@ -167,8 +167,34 @@ for (const [label, file] of builds) {
     writeSolution(m, desc, p);
     return true;
   };
+  // JSPI builds: pairwise two-view estimation in a second instance of the same build (as the
+  // pair workers do with the plain build), counting the tasks it served.
+  let pairCalls = 0, pairTasks = 0, helper = null;
+  const pairSolver = async (desc) => {
+    helper ??= await createModule({ print: () => {}, printErr: () => {} });
+    const H = helper, d = m.HEAPF64.slice(Number(desc) / 8, Number(desc) / 8 + 6), n = d[1];
+    const no = H._cw_two_view_sizes(0), nc = H._cw_two_view_sizes(1), nr = H._cw_two_view_sizes(2);
+    const opt = at(H._malloc(8 * (no + 2 * nc))), res = at(H._malloc(8 * nr));
+    H.HEAPF64.set(m.HEAPF64.subarray(d[2] / 8, d[2] / 8 + no), opt / 8);
+    for (let k = 0; k < n; k++) {
+      const r = m.HEAPF64.slice(d[4] / 8 + 8 * k, d[4] / 8 + 8 * k + 8);
+      H.HEAPF64.set(m.HEAPF64.subarray(d[3] / 8 + 2 * nc * k, d[3] / 8 + 2 * nc * (k + 1)), opt / 8 + no);
+      const p1 = at(H._malloc(16 * r[1] + 8)), p2 = at(H._malloc(16 * r[3] + 8)), mm = at(H._malloc(8 * r[5] + 8)), inl = at(H._malloc(8 * r[5] + 8));
+      H.HEAPF64.set(m.HEAPF64.subarray(r[0] / 8, r[0] / 8 + 2 * r[1]), p1 / 8);
+      H.HEAPF64.set(m.HEAPF64.subarray(r[2] / 8, r[2] / 8 + 2 * r[3]), p2 / 8);
+      H.HEAPU32.set(m.HEAPU32.subarray(r[4] / 4, r[4] / 4 + 2 * r[5]), mm / 4);
+      if (H._cw_two_view(d[0], opt, opt + 8 * no, p1, r[1], p2, r[3], mm, r[5], res, inl) !== 0) throw new Error(H.UTF8ToString(at(H._cw_error())));
+      const out = H.HEAPF64.slice(res / 8, res / 8 + nr);
+      m.HEAPF64.set(out, r[6] / 8);
+      m.HEAPU32.set(H.HEAPU32.subarray(inl / 4, inl / 4 + 2 * out[1]), r[7] / 4);
+      [p1, p2, mm, inl].forEach((q) => H._free(q));
+    }
+    H._free(opt); H._free(res);
+    pairCalls++; pairTasks += n;
+    return true;
+  };
   // Ceres prints its per-iteration progress (verbose) to stdout.
-  m = await createModule({ print: (s) => log.push(s), printErr: (s) => log.push(s), positioningSolver });
+  m = await createModule({ print: (s) => log.push(s), printErr: (s) => log.push(s), positioningSolver, pairSolver });
   const r = rng(7);
 
   // SIFT on 640 × 480 grey blobs.
@@ -215,6 +241,11 @@ for (const [label, file] of builds) {
       const probed = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
       ok(external !== null, `${what}: problem offered to the external solver (${external?.centres} centres, ${external?.points} points, ${external?.obs} observations)`);
       ok(probed.poses.every((v, i) => v === base.poses[i]), `${what}: declined, the same poses as Ceres alone`);
+      // Verification and calibration's relative poses in another instance: the same poses, bit for bit.
+      pairCalls = 0; pairTasks = 0;
+      const paired = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+      ok(pairCalls >= 2 && paired.poses.every((v, i) => v === base.poses[i]) && paired.points === base.points,
+        `${what}: two-view estimation in a second instance (${pairCalls} calls, ${pairTasks} pairs), the same poses and ${paired.points} points`);
       // Ceres' report prints 7 significant digits.
       const rel = Math.abs(external.initial / cr.initial - 1);
       ok(rel < 1e-6, `${what}: initial cost ${external.initial} in JavaScript, ${cr.initial} in Ceres (relative difference ${rel.toExponential(2)}, at the report's precision)`);

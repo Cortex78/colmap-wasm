@@ -3,5 +3,6 @@
 import createModule from "../wasm/colmap-jspi.mjs";
 import { solveInWorker, warmPositioningGpu } from "./positioning-worker.ts";
 import { serve } from "./worker-core.ts";
+import { solvePairsInWorker, warmPairPool } from "./pair-pool.ts";
 
-serve(createModule, solveInWorker, warmPositioningGpu);
+serve(createModule, solveInWorker, warmPositioningGpu, { solve: solvePairsInWorker, warm: warmPairPool });

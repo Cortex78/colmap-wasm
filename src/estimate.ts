@@ -141,7 +141,7 @@ export interface MapOptions {
    * `supportsThreads()`, the `64` builds `supportsMemory64()`.
    */
   variant?: Variant;
-  /** Threads for verification and the mapper on the `-mt` builds (default: all cores). */
+  /** Threads for verification and the mapper on the `-mt` builds (default: the cores, up to 16). */
   threads?: number;
   /** Linear solver of global positioning (default `sparse_schur`, as COLMAP). */
   positioningSolver?: (typeof positioningSolvers)[number];

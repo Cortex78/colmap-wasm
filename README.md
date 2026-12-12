@@ -140,10 +140,10 @@ in-browser orbit-video-to-Gaussian-Splatting app.
 
 ## SIMD and threads
 
-`SIMD=1` adds 128-bit SIMD (`-msimd128`, with Eigen on its SSE paths through emscripten's SSE4.2 headers) and `THREADS=1` adds pthreads (a worker pool sized to the machine, mimalloc), alone or with `WASM64=1`: `wasm/colmap{64}{-simd}{-mt}.{mjs,wasm}`. Threads share memory between workers, which browsers allow only on cross-origin isolated pages (COOP `same-origin` and COEP `require-corp` or `credentialless`); `supportsThreads()` says whether the page is one. `reconstruct` and `estimatePoses` take:
+`SIMD=1` adds 128-bit SIMD (`-msimd128`, with Eigen on its SSE paths through emscripten's SSE4.2 headers) and `THREADS=1` adds pthreads (a pool of 34 workers at most; mimalloc in wasm64, whose per-thread heaps would exhaust the 4 GB of wasm32), alone or with `WASM64=1`: `wasm/colmap{64}{-simd}{-mt}.{mjs,wasm}`. Threads share memory between workers, which browsers allow only on cross-origin isolated pages (COOP `same-origin` and COEP `require-corp` or `credentialless`); `supportsThreads()` says whether the page is one. `reconstruct` and `estimatePoses` take:
 
 - `variant`: `""`, `"64"`, `"-simd"`, `"-simd-mt"` or `"64-simd-mt"`; overrides `memory64`.
-- `threads`: threads for geometric verification (pairs in parallel, each seeded on its own, so the result does not depend on the count) and the mapper (rotation averaging, global positioning and bundle adjustment through Ceres). Default all cores.
+- `threads`: threads for geometric verification (pairs in parallel, each seeded on its own, so the result does not depend on the count) and the mapper (rotation averaging, global positioning and bundle adjustment through Ceres). Default: the cores, up to 16 (the worker pool is sized for 16).
 - `positioningSolver`: `"sparse_schur"` (COLMAP's), `"iterative_schur"`, `"cgnr"` or `"sparse_normal_cholesky"`.
 - `positioningOrdering`: keep the positioner's custom Schur ordering, which COLMAP drops when a seed is set.
 - `verbose`: Ceres full reports (time in residual and Jacobian evaluation against the linear solver) in the log.

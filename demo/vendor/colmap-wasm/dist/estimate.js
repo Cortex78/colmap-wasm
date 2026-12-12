@@ -2,6 +2,7 @@
 // on the GPU and COLMAP's geometric verification, view-graph calibration and
 // global mapper in a worker.
 import { exhaustivePairs } from "./pairs.js";
+import { fromColmapModel, pointColor, readColmapBinary } from "./colmap-files.js";
 import { SiftMatcher } from "./sift-matcher.js";
 const buildWorkers = {
     "": () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
@@ -55,7 +56,7 @@ function request(w, req, log, signal) {
                 return log?.(m.text);
             signal?.removeEventListener("abort", abort);
             if (m.kind === "error")
-                reject(new Error(`COLMAP: ${m.text}`));
+                reject(new Error(m.text.startsWith("GLOMAP") ? m.text : `COLMAP: ${m.text}`));
             else
                 resolve(m);
         };
@@ -121,7 +122,11 @@ export async function reconstruct(names, features, matches, options = {}) {
     const wide = options.memory64 === true || (options.memory64 === "auto" && supportsMemory64());
     if (wide && !supportsMemory64())
         throw new Error("This browser has no wasm64 (Memory64); use Chrome 133+ or Firefox 134+, or memory64: false.");
-    const variant = options.variant ?? (wide ? "64" : "");
+    const glomap = options.mapper === "glomap";
+    const variant = options.variant ?? (glomap ? (wide ? "64-jspi" : "-jspi") : wide ? "64" : "");
+    if (glomap && !variant.endsWith("-jspi"))
+        throw new Error("GLOMAP maps with the -jspi builds (variant \"-jspi\" or \"64-jspi\").");
+    const cameraModel = options.cameraModel ?? (glomap ? "simple_radial_per_image" : "simple_pinhole");
     if (variant.endsWith("-mt") && !supportsThreads())
         throw new Error("The threaded builds need a cross-origin isolated page (COOP and COEP headers).");
     if (variant.startsWith("64") && !supportsMemory64())
@@ -137,8 +142,12 @@ export async function reconstruct(names, features, matches, options = {}) {
         options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
         variant.endsWith("-jspi") ? pairWorkerCount(options.pairWorkers) : 0,
         variant.endsWith("-jspi") && options.bundleAdjustment ? 1 + ["gpu", "cpu", "check"].indexOf(options.bundleAdjustment) : 0,
-        ["simple_pinhole", "simple_radial_per_image", "simple_radial", "simple_pinhole_per_image"].indexOf(options.cameraModel ?? "simple_pinhole"),
+        ["simple_pinhole", "simple_radial_per_image", "simple_radial", "simple_pinhole_per_image"].indexOf(cameraModel),
+        glomap ? 1 : 0,
     ].map((v) => v ?? 0);
+    // Trailing zeros (defaults) are left out, so that builds with fewer options take the request.
+    while (mapOptions.length && mapOptions[mapOptions.length - 1] === 0)
+        mapOptions.pop();
     let r;
     try {
         r = await request(w, { kind: "map", width, height, names, keypoints: features.map((f) => f.keypoints), matches, seed: options.seed ?? 0, options: mapOptions }, options.onLog, options.signal);
@@ -146,8 +155,23 @@ export async function reconstruct(names, features, matches, options = {}) {
     finally {
         w.terminate();
     }
-    const radial = options.cameraModel === "simple_radial_per_image" || options.cameraModel === "simple_radial";
-    const perImage = options.cameraModel === "simple_radial_per_image" || options.cameraModel === "simple_pinhole_per_image";
+    if (glomap) {
+        if (!r.database)
+            throw new Error("COLMAP returned no database");
+        const g = variant.startsWith("64")
+            ? new Worker(new URL("./glomap64-worker.js", import.meta.url), { type: "module" })
+            : new Worker(new URL("./glomap-worker.js", import.meta.url), { type: "module" });
+        let files;
+        try {
+            files = await request(g, { kind: "glomap", database: r.database, verbose: options.verbose }, options.onLog, options.signal);
+        }
+        finally {
+            g.terminate();
+        }
+        return fromColmapModel(readColmapBinary(files), names, features);
+    }
+    const radial = cameraModel === "simple_radial_per_image" || cameraModel === "simple_radial";
+    const perImage = cameraModel === "simple_radial_per_image" || cameraModel === "simple_pinhole_per_image";
     const cameraOf = (i) => {
         const q = r.intrinsics.subarray(4 * i, 4 * i + 4);
         return { model: radial ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE", width, height, focal: q[0], cx: q[1], cy: q[2], ...(radial ? { k: q[3] } : {}) };
@@ -164,9 +188,7 @@ export async function reconstruct(names, features, matches, options = {}) {
         const track = [];
         for (let k = 0; k < len; k++, at += 2)
             track.push([r.tracks[at], r.tracks[at + 1]]);
-        const [i0, k0] = track[0];
-        const c = features[i0].colors.subarray(3 * k0, 3 * k0 + 3);
-        points.push({ xyz: [r.points[4 * j], r.points[4 * j + 1], r.points[4 * j + 2]], color: [c[0], c[1], c[2]], error: r.points[4 * j + 3], track });
+        points.push({ xyz: [r.points[4 * j], r.points[4 * j + 1], r.points[4 * j + 2]], color: pointColor(features, track), error: r.points[4 * j + 3], track });
     }
     const first = images.findIndex((im) => im.registered);
     const camera = first >= 0 ? cameraOf(first) : { model: radial ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE", width, height, focal: r.camera[0], cx: r.camera[1], cy: r.camera[2] };
@@ -197,9 +219,9 @@ export async function estimatePoses(images, options = {}) {
         throw aborted();
     const t2 = performance.now();
     onProgress?.({ stage: "mapping", done: 0, total: 1 });
-    const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment } = options;
+    const { mapper, seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment } = options;
     const reconstruction = await reconstruct(names, features, matches, {
-        seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
+        mapper, seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
         variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment, onLog: options.onLog, signal,
     });
     onProgress?.({ stage: "mapping", done: 1, total: 1 });

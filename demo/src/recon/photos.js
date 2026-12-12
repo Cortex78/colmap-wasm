@@ -166,7 +166,8 @@ function strongest(f, n) {
  *   positioningSolver?: 'sparse_schur' | 'iterative_schur' | 'cgnr' | 'sparse_normal_cholesky' | null,
  *   positioningOrdering?: boolean, verbose?: boolean, positioning?: 'auto' | 'gpu' | 'wasm',
  *   centreSolve?: 'gpu' | 'cpu' | 'check', pairWorkers?: number | 'auto', bundleAdjustment?: 'auto' | 'gpu' | 'cpu' | 'check' | 'wasm',
- *   cameraModel?: 'simple_pinhole' | 'simple_radial_per_image' | 'simple_radial' | 'simple_pinhole_per_image',
+ *   cameraModel?: 'simple_pinhole' | 'simple_radial_per_image' | 'simple_radial' | 'simple_pinhole_per_image' | null,
+ *   mapper?: 'glomap' | 'colmap',
  *   workers?: number, seed?: number,
  *   signal?: AbortSignal | null, onProgress?: (p: {stage: 'features' | 'matching' | 'mapping', done: number, total: number}) => void,
  *   onLog?: (line: string) => void}} [o]  verify 'auto': 'all' up to 300 pairs (25 photos exhaustive), else 'neighbours'
@@ -174,9 +175,20 @@ function strongest(f, n) {
  */
 export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive', verify = 'auto', partners = 8, retrieval = 'auto', siftSize = null, maxFeatures = null, memory64 = 'auto', maxTracks = null, variant = 'auto', threads = null,
   positioningSolver = 'iterative_schur', positioningOrdering = false, verbose = false, positioning = 'auto', centreSolve = 'gpu', pairWorkers = 'auto',
-  bundleAdjustment = 'auto', cameraModel = 'simple_pinhole', features: given = null, workers = null, seed = 0, signal = null,
+  bundleAdjustment = 'auto', cameraModel = null, mapper = 'glomap', features: given = null, workers = null, seed = 0, signal = null,
   onProgress = null, onLog = null } = {}) {
   if (photos.length < 2) throw new Error(`Reconstruction needs at least two photos; this folder has ${photos.length}.`);
+  // mapper 'glomap': PERF-GS's front end (pipeline.py): every pair matched and verified as colmap exhaustive_matcher does,
+  // a SIMPLE_RADIAL camera per photo as colmap feature_extractor makes them, `glomap mapper` (GLOMAP 1.2.0) on the
+  // verified database, then colmap image_undistorter. It needs the JSPI builds (Chrome 137+); without them the
+  // demo maps with COLMAP's global mapper. 'colmap': COLMAP 4.2.1's global mapper, one SIMPLE_PINHOLE camera.
+  if (mapper === 'glomap' && !supportsJSPI()) {
+    onLog?.('GLOMAP needs JavaScript Promise Integration (Chrome 137+); mapping with COLMAP\'s global mapper instead');
+    mapper = 'colmap';
+  }
+  const glomap = mapper === 'glomap';
+  cameraModel ??= glomap ? 'simple_radial_per_image' : 'simple_pinhole';
+  if (glomap && verify === 'auto') verify = 'all';
   const images = photos.map(([name, data]) => ({ name, data })), names = photos.map(([name]) => name), n = photos.length;
   const t0 = performance.now();
   const featureOptions = { workers: workers ?? await workerCount(photos[0][1]), signal, onProgress: (done, total) => onProgress?.({ stage: 'features', done, total }) };
@@ -218,17 +230,17 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   // with a positioning solve about twice as fast (Garden 163 s against 311 s, Kitchen 442 s against 912 s).
   // positioning 'auto': global positioning on WebGPU through the JSPI builds where the browser has JSPI (Chrome 137+)
   // and WebGPU; 'wasm' keeps it in COLMAP's Ceres. The GPU solver takes Ceres' steps (docs/gpu-positioning.md).
-  const gpu = positioning === 'gpu' || (positioning === 'auto' && supportsJSPI() && !!navigator.gpu);
+  const gpu = glomap || positioning === 'gpu' || (positioning === 'auto' && supportsJSPI() && !!navigator.gpu);
   const build = variant === 'auto' ? (gpu ? (wide ? '64-jspi' : '-jspi') : (wide ? '64' : '')) : variant;
-  const external = build.endsWith('-jspi') && positioning !== 'wasm';
+  const external = !glomap && build.endsWith('-jspi') && positioning !== 'wasm';
   // On the JSPI builds, geometric verification and view-graph calibration's relative poses run in a pool of workers
   // (pairWorkers 'auto': the cores less two, at most 12), and bundle adjustment on WebGPU in double-float
   // (bundleAdjustment 'auto' = 'gpu' there; 'wasm' keeps it in Ceres). Both give COLMAP's results (docs/gpu-bundle-adjustment.md).
-  const ba = build.endsWith('-jspi') && bundleAdjustment !== 'wasm' ? (bundleAdjustment === 'auto' ? 'gpu' : bundleAdjustment) : undefined;
+  const ba = !glomap && build.endsWith('-jspi') && bundleAdjustment !== 'wasm' ? (bundleAdjustment === 'auto' ? 'gpu' : bundleAdjustment) : undefined;
   if (variant === 'auto' && build.endsWith('-mt')) onLog?.(`mapping on ${threads ?? navigator.hardwareConcurrency} threads`);
   let rec;
   try {
-    rec = await reconstruct(names, features, verified, { seed, onLog, signal, variant: build, maxTracks: maxTracks ?? undefined,
+    rec = await reconstruct(names, features, verified, { mapper, seed, onLog, signal, variant: build, maxTracks: maxTracks ?? undefined,
       threads: threads ?? undefined, positioningSolver: positioningSolver ?? undefined, positioningOrdering, verbose,
       externalPositioning: external, centreSolve, pairWorkers, bundleAdjustment: ba, cameraModel });
   }
@@ -252,7 +264,7 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   }
   for (const [name, bytes] of Object.entries(model)) files.set('sparse/0/' + name, bytes);
   return { files, model, reconstruction: rec, features: found, summary: { photos: n, registered, points: rec.points.length, keypoints,
-    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: external ? 'gpu' : 'wasm', bundleAdjustment: ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, cameraModel, camera: rec.camera,
+    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: glomap ? 'glomap' : external ? 'gpu' : 'wasm', bundleAdjustment: glomap ? 'glomap' : ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, mapper, cameraModel, camera: rec.camera,
     undistortedCamera: undistorted?.first ?? null,
     seconds: { features: (t1 - t0) / 1000, matching: (t2 - t1) / 1000, mapping: (t3 - t2) / 1000 } } };
 }

@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PERF-GS in the browser</title>
+<script src="coi.js"></script>
+<meta name="claude:search" content="A Gaussian splatting trainer that runs entirely in the browser on WebGPU: pick a folder of photos (or a COLMAP scene), let COLMAP find the camera poses in the page, train PERF-GS splats on the local GPU and watch the model form live. Orbit the trained scene, compare renders with the original photos, read held-out PSNR and save the splats as a PLY. Works like a 3DGS training studio or NeRF trainer with a built-in viewer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#04140d);--ink:light-dark(#0a0a0a,#e9f7ef);--em:#00a86b;--em-ink:light-dark(#ffffff,#04140d);--pink:light-dark(#ffd6e0,#3b1f28);--pink-ink:light-dark(#0a0a0a,#ffe3ea);--line:light-dark(#0a0a0a,#2a4a3a);--mute:light-dark(#4a4a4a,#9fbfae)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-weight:800;line-height:1.05;margin:0}
+button,select,input{font:inherit;font-size:16px}
+button{min-height:44px;border:2px solid currentColor;border-radius:0;padding:0 16px;font-weight:700;cursor:pointer;background:transparent;color:inherit}
+button:disabled{opacity:.4;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--pink);outline-offset:2px}
+pre,.scroll{overflow-x:auto}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px;padding:16px max(16px,calc((100vw - 1240px)/2));border-bottom:2px solid var(--line)}
+header h1{font-size:clamp(26px,3.4vw,36px)}
+header p{margin:0;color:var(--mute);flex:1 1 320px}
+header .claude{display:flex;gap:8px;margin-inline-start:auto}
+</style>
+<header>
+  <h1>PERF-GS in the browser</h1>
+  <p>Gaussian-splat training on WebGPU from a COLMAP folder. Photos stay on this computer.</p>
+  <div class="claude"><claude-people></claude-people><claude-comment></claude-comment><claude-share></claude-share></div>
+</header>
+
+<style>
+main{display:grid;grid-template-columns:minmax(0,1fr);max-width:1240px;margin:0 auto}
+@media(min-width:960px){main{grid-template-columns:minmax(0,1.9fr) minmax(0,1fr)}}
+#viewer{padding:16px;display:flex;flex-direction:column;gap:12px}
+#stage{position:relative;background:#000;aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden;touch-action:none}
+#view{width:100%;height:100%;object-fit:contain;display:none;cursor:grab}
+#view.on{display:block}
+#view:active{cursor:grabbing}
+#empty{color:#e9f7ef;text-align:center;padding:24px;max-width:460px}
+#empty svg{width:min(260px,60%);height:auto;display:block;margin:0 auto 12px}
+#empty b{display:block;font-size:22px;font-weight:800;margin-bottom:4px}
+#hint{position:absolute;left:12px;bottom:10px;color:#fff;font-size:13px;background:rgba(0,0,0,.55);padding:3px 8px;pointer-events:none;display:none}
+#badge{position:absolute;right:12px;top:10px;color:#04140d;background:#ffd6e0;font-size:13px;font-weight:700;padding:3px 8px;display:none}
+#stage.drag{outline:4px dashed var(--em);outline-offset:-10px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.row label{display:flex;align-items:center;gap:8px}
+#cam{flex:1 1 260px;min-height:44px;padding:0 10px;border:2px solid var(--line);background:var(--bg);color:var(--ink)}
+#split{width:140px;accent-color:var(--em)}
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--em)}
+</style>
+<main>
+<section id="viewer" aria-label="Viewer">
+  <div id="stage">
+    <canvas id="view" width="16" height="9" aria-label="Rendered splats"></canvas>
+    <div id="empty">
+      <svg viewBox="0 0 260 150" aria-hidden="true">
+        <g fill="none" stroke="#00a86b" stroke-width="3"><path d="M20 120h220"/><path d="M60 120l30-58h80l30 58"/><path d="M90 62l14-26h52l14 26"/></g>
+        <g fill="#ffd6e0" opacity=".9"><ellipse cx="74" cy="96" rx="22" ry="9" transform="rotate(-18 74 96)"/><ellipse cx="132" cy="84" rx="30" ry="11"/><ellipse cx="186" cy="98" rx="20" ry="8" transform="rotate(22 186 98)"/><ellipse cx="130" cy="50" rx="18" ry="7"/></g>
+        <g fill="#00a86b"><circle cx="40" cy="30" r="5"/><circle cx="220" cy="26" r="5"/><circle cx="24" cy="76" r="4"/><circle cx="236" cy="70" r="4"/></g>
+        <g stroke="#00a86b" stroke-width="1.5" stroke-dasharray="4 4"><path d="M40 30L120 80"/><path d="M220 26L140 80"/></g>
+      </svg>
+      <b>Drop a folder of photos here</b>
+      Photos alone, JPEG or PNG, all the same size: COLMAP finds the camera poses in this page. A COLMAP folder with images/ and sparse/0/ skips that step.
+    </div>
+    <div id="hint">Drag to orbit · Shift+drag to pan · scroll to zoom · double-click to return to the photo's view</div>
+    <div id="badge"></div>
+  </div>
+  <div class="row">
+    <select id="cam" aria-label="Camera" disabled><option>No scene yet</option></select>
+    <button id="spin" disabled aria-pressed="false">Turntable</button>
+    <button id="reset" disabled>Photo view</button>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="compare" disabled> Compare with photo</label>
+    <input type="range" id="split" min="0" max="1" step="0.001" value="0.5" disabled aria-label="Split position">
+    <span id="camnote" style="color:var(--mute);font-size:14px"></span>
+  </div>
+</section>
+
+<style>
+#panel{background:var(--em);color:var(--em-ink);padding:20px 16px;display:flex;flex-direction:column;gap:16px}
+#panel h2{font-size:22px}
+#pick{display:flex;flex-direction:column;gap:6px}
+#pick label.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;border:2px solid currentColor;font-weight:700;cursor:pointer;padding:0 16px}
+#pick input{position:absolute;opacity:0;width:1px;height:1px}
+#sceneInfo{font-size:15px}
+.linkish{border:0;background:none;color:inherit;font:inherit;font-size:14px;text-decoration:underline;cursor:pointer;padding:0;min-height:28px;align-self:flex-start;text-align:left}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.grid label{display:flex;flex-direction:column;gap:4px;font-size:14px;font-weight:500}
+.grid select,.grid input{min-height:44px;padding:0 8px;border:2px solid currentColor;background:transparent;color:inherit}
+.grid select option{color:#000}
+.act{display:flex;gap:10px;flex-wrap:wrap}
+#start{background:var(--em-ink);color:var(--em);border-color:var(--em-ink);flex:1}
+#gpu{font-size:14px}
+</style>
+<aside id="panel" aria-label="Training">
+  <div id="pick">
+    <h2>Scene</h2>
+    <label class="btn" for="folder">Choose scene folder</label>
+    <input type="file" id="folder" webkitdirectory multiple>
+    <label for="loose" style="font-size:14px;text-decoration:underline;cursor:pointer;align-self:flex-start;min-height:28px">or pick the files: photos, with or without cameras, images and points3D</label>
+    <input type="file" id="loose" multiple accept="image/*,.bin,.txt">
+    <button type="button" id="sample" class="linkish">or try 63 sample photos of a truck</button>
+    <div id="sceneInfo">No folder chosen.</div>
+  </div>
+  <div class="grid">
+    <label>Preset <select id="preset"></select></label>
+    <label>Steps <input id="steps" type="number" min="0" step="100" value="3000"></label>
+    <label>Downsample <select id="ds"><option value="1">1 (full size)</option><option value="2" selected>2</option><option value="4">4</option><option value="8">8</option></select></label>
+    <label>Seed <input id="seed" type="number" value="42"></label>
+  </div>
+  <div class="grid" id="reconRow" style="display:none">
+    <label>Photo order <select id="pairs"><option value="exhaustive" selected>Any order: match all pairs</option><option value="sequential">A sequence: match neighbours</option></select></label>
+    <label>Pairs verified <select id="verify"><option value="auto" selected>Automatic</option><option value="neighbours">Best partners, fast</option><option value="all">All pairs, as COLMAP</option></select></label>
+    <label>Mapper <select id="mapper"><option value="glomap" selected>GLOMAP, as PERF-GS</option><option value="colmap">COLMAP global mapper</option></select></label>
+  </div>
+  <div id="maskRow" style="display:none">
+    <label for="mask" style="font-size:14px;text-decoration:underline;cursor:pointer;display:inline-block;min-height:28px">Blue-noise mask (optional): NVIDIA's STBN.zip or a .npy</label>
+    <input type="file" id="mask" accept=".zip,.npy" style="position:absolute;opacity:0;width:1px;height:1px">
+    <div id="maskInfo" style="font-size:14px">Without a mask file, Ultrafast picks its quarter of the pixels with white noise.</div>
+  </div>
+  <div class="act">
+    <button id="start" disabled>Train</button>
+    <button id="stop" disabled>Stop</button>
+  </div>
+  <div id="gpu">Checking WebGPU…</div>
+</aside>
+</main>
+
+<style>
+#run{background:var(--pink);color:var(--pink-ink)}
+#run .wrap{max-width:1240px;margin:0 auto;padding:20px 16px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:960px){#run .wrap{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px}
+.fig b{display:block;font-size:clamp(28px,4vw,40px);font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums}
+.fig span{font-size:14px}
+#bar{height:10px;background:rgba(0,0,0,.12);margin-top:14px}
+#bar i{display:block;height:100%;width:0;background:#0a0a0a}
+:root[data-theme=dark] #bar i{background:#ffe3ea}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) #bar i{background:#ffe3ea}}
+#stages{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+#stages li{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid rgba(0,0,0,.15);font-size:15px}
+#stages li::before{content:"";width:10px;height:10px;border:2px solid currentColor;border-radius:50%;margin-top:6px;flex:none}
+#stages li span{flex:1}
+#stages li.run::before{background:var(--em);border-color:var(--em)}
+#stages li.done::before{background:currentColor}
+#stages li.skip{opacity:.45}
+#stages li em{font-style:normal;font-variant-numeric:tabular-nums}
+#exportRow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px}
+#msg{font-size:15px;font-weight:500}
+</style>
+<section id="run" aria-label="Run">
+  <div class="wrap">
+    <div>
+      <div class="figs">
+        <div class="fig"><b id="fStep">0</b><span>steps</span></div>
+        <div class="fig"><b id="fCount">0</b><span>splats</span></div>
+        <div class="fig"><b id="fTime">0.0 s</b><span>elapsed</span></div>
+        <div class="fig"><b id="fPsnr">–</b><span id="lPsnr">held-out PSNR</span></div>
+      </div>
+      <div id="bar"><i></i></div>
+      <div id="exportRow">
+        <button id="export" disabled>Save splats (.ply in .zip)</button>
+        <span id="msg"></span>
+      </div>
+    </div>
+    <ol id="stages"></ol>
+  </div>
+</section>
+
+<style>
+#logs{max-width:1240px;margin:0 auto;padding:16px}
+#logs summary{cursor:pointer;font-weight:700;min-height:44px;display:flex;align-items:center}
+#log{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:light-dark(#f3f3f3,#0a2218);padding:12px;max-height:340px;overflow:auto;white-space:pre-wrap;margin:0}
+</style>
+<details id="logs"><summary>Trainer log</summary><pre id="log"></pre></details>
+
+<script type="module">
+import { createTrainer, normaliseFiles, PRESETS, presetArgs, loadScalarVolume, classifyFiles, reconstructScene, supportsMemory64 } from './src/index.js';
+{
+const $ = id => document.getElementById(id);
+const S = { files: null, name: 'scene', trainer: null, app: null, running: false, ready: false, pose: null, base: null, pivot: null, up: null,
+  idx: 0, compare: false, split: 0.5, spin: false, dirty: true, lastDraw: 0, gl: null, photoIdx: -1, perView: new Map(), t0: 0, timer: 0 };
+const STAGES = [['files', 'Read folder'], ['features', 'SIFT features'], ['matching', 'Matching on the GPU'], ['poses', 'Camera poses'], ['colmap', 'COLMAP model read'], ['stereo', 'Stereo seeds'], ['targets', 'Photos decoded'], ['lens', 'Lens fall-off fit'],
+  ['pipeline', 'GPU kernels and buffers'], ['structure', 'Structure fields'], ['train', 'Training'], ['evaluate', 'Held-out PSNR']];
+const fmtCount = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
+const logLines = [];
+const log = line => { logLines.push(String(line)); if (logLines.length > 400) logLines.shift(); $('log').textContent = logLines.join('\n'); $('log').scrollTop = 1e9; };
+const msg = t => { $('msg').textContent = t; };
+
+// presets
+for (const p of Object.keys(PRESETS)) { const o = document.createElement('option'); o.value = p; o.textContent = p[0].toUpperCase() + p.slice(1); if (p === 'balanced') o.selected = true; $('preset').append(o); }
+const sparse = () => +presetArgs($('preset').value).stbn_pixel_fraction < 1;
+$('preset').onchange = () => { $('steps').value = presetArgs($('preset').value).iters; $('maskRow').style.display = sparse() ? '' : 'none'; };
+// Ultrafast's blue-noise mask: the volume PERF-GS reads from its .stbn cache (NVIDIA's STBN.zip) or from --stbn-file (.npy).
+$('mask').onchange = async e => {
+  const f = e.target.files[0]; S.mask = null;
+  if (!f) { $('maskInfo').textContent = 'Without a mask file, Ultrafast picks its quarter of the pixels with white noise.'; return; }
+  $('maskInfo').textContent = `Reading ${f.name}…`;
+  try {
+    const v = await loadScalarVolume(f);
+    if (v.shape.length !== 3 || v.shape[0] < 64 || v.shape[1] < 128 || v.shape[2] < 128) throw new Error(`the volume is ${v.shape.join(' x ')}; it needs at least 64 x 128 x 128`);
+    S.mask = f; $('maskInfo').textContent = `${f.name}: ${v.shape.join(' x ')} mask, used by Ultrafast.`;
+  } catch (err) { $('maskInfo').textContent = `${f.name} cannot be used: ${err.message}`; }
+};
+
+// stage list
+function resetStages() { $('stages').replaceChildren(...STAGES.map(([k, label]) => { const li = document.createElement('li'); li.dataset.k = k; const s = document.createElement('span'); s.textContent = label; const e = document.createElement('em'); li.append(s, e); return li; })); }
+function stage(k, state, seconds) {
+  const items = [...$('stages').children], at = items.findIndex(li => li.dataset.k === k);
+  if (at < 0) return;
+  if (state === 'done') for (let i = 0; i < at; i++) if (!items[i].classList.contains('done')) { items[i].className = 'skip'; items[i].querySelector('em').textContent = 'skipped'; }
+  const li = items[at]; li.className = state; if (seconds != null) li.querySelector('em').textContent = seconds.toFixed(2) + ' s';
+  if (state === 'done' && items[at + 1] && !items[at + 1].className) items[at + 1].className = 'run';
+}
+resetStages();
+function idleStages() { [...$('stages').children].forEach(li => { if (li.className === 'run') li.className = ''; }); }
+
+// WebGPU probe
+(async () => {
+  try {
+    if (!navigator.gpu) throw new Error('This browser has no WebGPU. Use a current Chrome or Edge on a computer with a GPU.');
+    const a = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!a) throw new Error('No WebGPU adapter is available here.');
+    const need = ['subgroups', 'shader-f16'].filter(f => !a.features.has(f)), info = a.info || {};
+    const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(' ') || 'GPU';
+    S.gpuText = need.length ? `WebGPU on ${name}, but it lacks ${need.join(' and ')}; training cannot run.` : `WebGPU ready on ${name}.`;
+    S.gpuOk = !need.length; status(); refreshStart();
+  } catch (e) { S.gpuText = e.message; S.gpuOk = false; status(); }
+})();
+// one decode worker started from the page's own files, as training will start sixteen
+(() => {
+  try {
+    const w = new Worker(new URL('./src/data/worker.js', location.href), { type: 'module' }), t = setTimeout(() => { S.workers = 'slow'; status(); w.terminate(); }, 15000);
+    w.onmessage = ({ data }) => { if (data?.ready) { clearTimeout(t); S.workers = 'ready'; status(); w.terminate(); } };
+    w.onerror = e => { e.preventDefault?.(); clearTimeout(t); S.workers = 'failed'; status(); };
+  } catch { S.workers = 'failed'; status(); }
+})();
+// COLMAP's WebAssembly in its own worker, on a small test image: the photos-only path depends on it
+(async () => {
+  try {
+    const w = new Worker(new URL('./vendor/colmap-wasm/dist/worker.js', location.href), { type: 'module' });
+    const c = new OffscreenCanvas(96, 96), g = c.getContext('2d');
+    g.fillStyle = '#777'; g.fillRect(0, 0, 96, 96); g.fillStyle = '#fff'; g.fillRect(30, 30, 36, 36);
+    const blob = await c.convertToBlob({ type: 'image/png' }), t = setTimeout(() => { S.colmap = 'slow'; status(); w.terminate(); }, 45000);
+    w.onmessage = ({ data }) => { if (data.kind === 'log') return; clearTimeout(t); S.colmap = data.kind === 'features' ? 'ready' : `failed: ${data.text}`; status(); w.terminate(); };
+    w.onerror = e => { e.preventDefault?.(); clearTimeout(t); S.colmap = `failed: ${e.message || 'the worker did not load'}`; status(); };
+    w.postMessage({ kind: 'extract', id: 0, data: blob });
+  } catch (e) { S.colmap = `failed: ${e.message}`; status(); }
+})();
+function status() {
+  const parts = [S.gpuText || 'Checking WebGPU…'];
+  if (S.workers === 'ready') parts.push('Workers ready.'); else if (S.workers) parts.push('Workers could not start; photos decode on the main thread.');
+  if (S.colmap === 'ready') parts.push('COLMAP ready for photos alone.'); else if (S.colmap) parts.push(`COLMAP cannot run here (${S.colmap.replace(/^failed: /, '')}); a folder needs its sparse/0 model.`);
+  if (S.downloads) parts.push('Saving is available.');
+  $('gpu').textContent = parts.join(' ');
+}
+function refreshStart() { $('start').disabled = !(S.gpuOk && (S.files || S.photos) && !S.running); }
+
+// scene folder: picker and drop
+function setFiles(entries, label) {
+  S.photos = null; S.recon = null; $('reconRow').style.display = 'none';
+  const kind = classifyFiles(entries);
+  if (kind.kind === 'images') return setPhotos(kind.photos, label);
+  try {
+    const t = performance.now(), map = normaliseFiles(entries);
+    const photos = [...map.keys()].filter(p => /^images\//i.test(p) && /\.(jpe?g|png|webp|bmp|tiff?)$/i.test(p)).length;
+    const bytes = [...map.values()].reduce((s, v) => s + (v.size ?? v.byteLength ?? 0), 0);
+    S.files = map; S.name = (label || 'scene').replace(/[^\w.-]+/g, '_');
+    $('sceneInfo').textContent = `${label || 'Scene'}: ${photos} photos, ${(bytes / 1e6).toFixed(0)} MB, sparse model found.`;
+    stage('files', 'done', (performance.now() - t) / 1000); idleStages();
+    msg('Ready to train.');
+  } catch (e) { S.files = null; $('sceneInfo').textContent = e.message.replace(/^\w+Error: /, ''); }
+  refreshStart();
+}
+// photos alone: COLMAP runs in the page before training; the files stay as they are
+async function setPhotos(photos, label) {
+  const t = performance.now(), bytes = photos.reduce((s, [, v]) => s + (v.size ?? v.byteLength ?? 0), 0);
+  S.files = null; S.photos = photos; S.name = (label || 'scene').replace(/[^\w.-]+/g, '_'); $('reconRow').style.display = '';
+  let size = '';
+  try {
+    const b = await createImageBitmap(photos[0][1]); size = ` of ${b.width} x ${b.height}`;
+    const ds = [1, 2, 4, 8].find(d => Math.round(b.width / d) <= 1600) ?? 8; b.close();
+    $('ds').value = String(ds);
+  } catch {}
+  $('sceneInfo').textContent = `${label || 'Photos'}: ${photos.length} photos${size}, ${(bytes / 1e6).toFixed(0)} MB, no COLMAP model: the camera poses are found here first.`;
+  stage('files', 'done', (performance.now() - t) / 1000); idleStages();
+  msg('Ready: COLMAP finds the camera poses, then training starts.');
+  refreshStart();
+}
+// sample photos shipped with the page: Tanks and Temples Truck, every fourth photo, files unchanged (CC BY 4.0)
+$('sample').onclick = async () => {
+  if (S.running) return;
+  try {
+    $('sample').disabled = true; msg('Loading the sample photos…'); resetStages();
+    const base = new URL('./samples/truck/', location.href), names = await (await fetch(new URL('files.json', base))).json();
+    const photos = [];
+    for (let i = 0; i < names.length; i += 8) photos.push(...await Promise.all(names.slice(i, i + 8).map(async n => [n, await (await fetch(new URL(n, base))).blob()])));
+    await setPhotos(photos, 'truck_sample');
+    $('sceneInfo').textContent += ' Photos: Truck, Tanks and Temples (Knapitsch et al., 2017), CC BY 4.0.';
+  } catch (e) { msg(`The sample photos did not load: ${e.message}`); }
+  finally { $('sample').disabled = false; }
+};
+// loose files (no folder paths): COLMAP model files go to sparse/0/, photos to images/
+function placeLoose(list) {
+  const m = new Map();
+  for (const f of list) { if (/^(cameras|images|points3D)\.(bin|txt)$/i.test(f.name)) m.set('sparse/0/' + f.name, f); else if (/\.(jpe?g|png|webp|bmp|tiff?)$/i.test(f.name)) m.set('images/' + f.name, f); }
+  return m;
+}
+$('folder').onchange = e => { const list = [...e.target.files], top = list[0]?.webkitRelativePath?.split('/')[0];
+  resetStages(); setFiles(list.some(f => (f.webkitRelativePath || '').includes('/')) ? list : placeLoose(list), top || 'scene'); };
+$('loose').onchange = e => { resetStages(); setFiles(placeLoose([...e.target.files]), 'scene'); };
+const stageEl = $('stage');
+stageEl.addEventListener('dragover', e => { e.preventDefault(); stageEl.classList.add('drag'); });
+stageEl.addEventListener('dragleave', () => stageEl.classList.remove('drag'));
+stageEl.addEventListener('drop', async e => {
+  e.preventDefault(); stageEl.classList.remove('drag'); if (S.running) return;
+  const roots = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean), out = [];
+  const walk = async (entry, path) => {
+    if (entry.isFile) { out.push([path + entry.name, await new Promise((res, rej) => entry.file(res, rej))]); return; }
+    const reader = entry.createReader(); let batch;
+    do { batch = await new Promise((res, rej) => reader.readEntries(res, rej)); for (const c of batch) await walk(c, path + entry.name + '/'); } while (batch.length);
+  };
+  msg('Reading the dropped folder…');
+  for (const r of roots) await walk(r, '');
+  resetStages(); setFiles(new Map(out), roots.length === 1 && roots[0].isDirectory ? roots[0].name : 'scene');
+});
+
+// math for the orbit camera (world-to-camera R rows, OpenCV axes: x right, y down, z forward)
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], sub = (a, b) => a.map((v, i) => v - b[i]), add = (a, b) => a.map((v, i) => v + b[i]);
+const mul = (a, s) => a.map(v => v * s), unit = a => mul(a, 1 / Math.hypot(...a)), T = M => [0, 1, 2].map(i => M.map(r => r[i]));
+const mv = (M, v) => M.map(r => dot(r, v)), mm = (A, B) => A.map(r => [0, 1, 2].map(j => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]));
+const rot = (axis, ang) => { const [x, y, z] = unit(axis), c = Math.cos(ang), s = Math.sin(ang), t = 1 - c;
+  return [[t * x * x + c, t * x * y - s * z, t * x * z + s * y], [t * x * y + s * z, t * y * y + c, t * y * z - s * x], [t * x * z - s * y, t * y * z + s * x, t * z * z + c]]; };
+function poseOf(cam) { const R = cam.view.slice(0, 3).map(r => r.slice(0, 3)), t = cam.view.slice(0, 3).map(r => r[3]); return { R, C: mul(mv(T(R), t), -1) }; }
+function sceneFrame() {
+  const app = S.app, idx = app.scene.trainIndices, A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], b = [0, 0, 0]; let up = [0, 0, 0];
+  for (const i of idx) {
+    const { R, C } = poseOf(app.camera(i)), d = R[2];
+    up = add(up, mul(R[1], -1));
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) { const m = (r === c ? 1 : 0) - d[r] * d[c]; A[r][c] += m; b[r] += m * C[c]; }
+  }
+  const det = M => M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+  const D = det(A), col = (M, k, v) => M.map((r, i) => r.map((x, j) => j === k ? v[i] : x));
+  S.pivot = Math.abs(D) > 1e-9 ? [0, 1, 2].map(k => det(col(A, k, b)) / D) : idx.map(i => poseOf(app.camera(i)).C).reduce((s, c) => add(s, mul(c, 1 / idx.length)), [0, 0, 0]);
+  S.up = unit(up);
+}
+function camera() {
+  const { R, C } = S.pose, t = mul(mv(R, C), -1), base = S.base;
+  return { view: [[...R[0], t[0]], [...R[1], t[1]], [...R[2], t[2]], [0, 0, 0, 1]], proj: base.proj, width: base.width, height: base.height };
+}
+function orbit(dx, dy) {
+  const P = S.pivot, { R, C } = S.pose, Q = mm(rot(R[0], -dy * 0.006), rot(S.up, -dx * 0.006));
+  S.pose = { R: mm(R, T(Q)), C: add(P, mv(Q, sub(C, P))) }; S.dirty = true; offPhoto();
+}
+function pan(dx, dy) {
+  const { R, C } = S.pose, d = Math.hypot(...sub(C, S.pivot)) * 0.0015, shift = add(mul(R[0], -dx * d), mul(R[1], -dy * d));
+  S.pose = { R, C: add(C, shift) }; S.pivot = add(S.pivot, shift); S.dirty = true; offPhoto();
+}
+function zoom(f) { const P = S.pivot; S.pose = { R: S.pose.R, C: add(P, mul(sub(S.pose.C, P), f)) }; S.dirty = true; offPhoto(); }
+function offPhoto() { $('camnote').textContent = S.compare ? 'The photo lines up only at the photo view.' : ''; }
+function toPhoto(i) { S.idx = i; S.base = S.app.camera(i); S.pose = poseOf(S.base); S.dirty = true; $('camnote').textContent = ''; loadPhoto(); }
+
+// drawing: the trainer's own rasterizer renders into its rgba32float output, a tiny pass shows it on the canvas
+const BLIT = `struct U { size: vec2f, split: f32, mode: f32 };
+@group(0) @binding(0) var img: texture_2d<f32>;
+@group(0) @binding(1) var photo: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> u: U;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0)); return vec4f(p[i], 0.0, 1.0); }
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let q = vec2i(pos.xy); let x = u.split * u.size.x;
+  if (u.mode > 0.5 && abs(pos.x - x) < 1.5) { return vec4f(1.0, 0.84, 0.88, 1.0); }
+  if (u.mode > 0.5 && pos.x > x) { return vec4f(textureLoad(photo, q, 0).rgb, 1.0); }
+  return vec4f(clamp(textureLoad(img, q, 0).rgb, vec3f(0.0), vec3f(1.0)), 1.0); }`;
+function setupView() {
+  const app = S.app, dev = app.rt.device, W = app.scene.width, H = app.scene.height, cv = $('view');
+  cv.width = W; cv.height = H; $('stage').style.aspectRatio = `${W} / ${H}`;
+  const ctx = cv.getContext('webgpu'), format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device: dev, format, alphaMode: 'opaque' });
+  const tex = { texture: { sampleType: 'unfilterable-float' }, visibility: GPUShaderStage.FRAGMENT };
+  const layout = dev.createBindGroupLayout({ entries: [{ binding: 0, ...tex }, { binding: 1, ...tex }, { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: {} }] });
+  const module = dev.createShaderModule({ code: BLIT });
+  const pipe = dev.createRenderPipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [layout] }), vertex: { module, entryPoint: 'vs' },
+    fragment: { module, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
+  const photo = dev.createTexture({ size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const ubo = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const group = dev.createBindGroup({ layout, entries: [{ binding: 0, resource: app.pipeline.rasterizer.b.raster.output_image.createView() },
+    { binding: 1, resource: photo.createView() }, { binding: 2, resource: { buffer: ubo } }] });
+  S.gl = { dev, ctx, pipe, group, ubo, photo, W, H };
+  sceneFrame();
+  const sel = $('cam'), test = new Set(app.scene.testIndices), names = app.scene.colmapScene.images.map(e => e.imageName);
+  const order = [...app.scene.testIndices, ...app.scene.trainIndices];
+  sel.replaceChildren(...order.map(i => { const o = document.createElement('option'); o.value = i; o.textContent = `${test.has(i) ? 'Held-out' : 'Training'} · ${names[i]}`; return o; }));
+  sel.disabled = false; ['spin', 'reset', 'compare'].forEach(id => $(id).disabled = false);
+  cv.classList.add('on'); $('empty').style.display = 'none'; $('hint').style.display = 'block';
+  toPhoto(order[0]); sel.value = order[0];
+}
+function loadPhoto() {
+  if (!S.gl || !S.compare || S.photoIdx === S.idx) return;
+  const t = S.app.targets.srgb[S.idx]; if (!t?.packed) return;
+  S.gl.dev.queue.writeTexture({ texture: S.gl.photo }, t.packed, { bytesPerRow: S.gl.W * 4 }, [S.gl.W, S.gl.H]); S.photoIdx = S.idx;
+}
+function draw() {
+  const g = S.gl, pipe = S.app.pipeline; if (!g) return;
+  pipe.submit(pass => pipe.rasterizer.record(pass, camera(), { shDegree: pipe.activeShDegree, hardness: pipe.hardness }));
+  g.dev.queue.writeBuffer(g.ubo, 0, new Float32Array([g.W, g.H, S.split, S.compare ? 1 : 0]));
+  const enc = g.dev.createCommandEncoder(), pass = enc.beginRenderPass({ colorAttachments: [{ view: g.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+  pass.setPipeline(g.pipe); pass.setBindGroup(0, g.group); pass.draw(3); pass.end(); g.dev.queue.submit([enc.finish()]);
+  if (!S.running) pipe.lib.retireTransient();
+  S.dirty = false; S.lastDraw = performance.now();
+}
+// idle: draw on demand; training: draw only from the progress callback, which runs between two training steps
+function frame() {
+  if (S.ready && !S.running) { if (S.spin) { orbit(2.2, 0); } if (S.dirty) draw(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// pointer controls
+const cv = $('view'); let drag = null;
+cv.addEventListener('pointerdown', e => { if (!S.ready) return; drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2 }; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY; drag.pan ? pan(dx, dy) : orbit(dx, dy); });
+cv.addEventListener('pointerup', () => { drag = null; });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => { if (!S.ready) return; e.preventDefault(); zoom(Math.exp(e.deltaY * 0.0012)); }, { passive: false });
+cv.addEventListener('dblclick', () => S.ready && toPhoto(S.idx));
+$('cam').onchange = e => toPhoto(+e.target.value);
+$('reset').onclick = () => toPhoto(S.idx);
+$('spin').onclick = () => { S.spin = !S.spin; $('spin').setAttribute('aria-pressed', S.spin); $('spin').textContent = S.spin ? 'Stop turntable' : 'Turntable'; };
+$('compare').onchange = e => { S.compare = e.target.checked; $('split').disabled = !S.compare; loadPhoto(); S.dirty = true; offPhoto(); };
+$('split').oninput = e => { S.split = +e.target.value; S.dirty = true; };
+
+// training
+function tick() { const t = (performance.now() - S.t0) / 1000; $('fTime').textContent = t < 60 ? t.toFixed(1) + ' s' : `${Math.floor(t / 60)} min ${String(Math.floor(t % 60)).padStart(2, '0')} s`; }
+function onProgress(ev) {
+  if (ev.stage === 'train' && ev.step != null) {
+    $('fStep').textContent = ev.step.toLocaleString('en-GB'); $('fCount').textContent = fmtCount(ev.count);
+    const total = S.trainer.args.iters; if (total) $('bar').firstElementChild.style.width = (100 * ev.step / total).toFixed(1) + '%';
+    if (ev.report && ev.report.step !== S.reportStep) { S.reportStep = ev.report.step; $('fPsnr').textContent = ev.report.psnr.toFixed(2) + ' dB'; $('lPsnr').textContent = `training photo, step ${ev.report.step}`; }
+    if (S.spin) orbit(6, 0);
+    if (S.ready && performance.now() - S.lastDraw > 70) draw();
+    return;
+  }
+  stage(ev.stage, 'done', ev.seconds);
+}
+async function start() {
+  if (S.app) { try { S.app.rt?.device?.destroy(); } catch {} S.trainer?.dispose(); }
+  Object.assign(S, { trainer: null, app: null, ready: false, trained: false, gl: null, photoIdx: -1, perView: new Map(), running: true });
+  $('badge').style.display = 'none';
+  $('view').classList.remove('on'); $('empty').style.display = ''; $('hint').style.display = 'none';
+  ['start', 'export'].forEach(id => $(id).disabled = true); $('stop').disabled = false; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('sample').disabled = true;
+  const reuse = S.photos && S.recon, recon = S.photos && !S.recon;
+  [...$('stages').children].forEach(li => { if (li.dataset.k !== 'files' && !(reuse && ['features', 'matching', 'poses'].includes(li.dataset.k))) { li.className = ''; li.querySelector('em').textContent = ''; } });
+  stage(recon ? 'features' : 'colmap', 'run'); $('fPsnr').textContent = '–'; $('lPsnr').textContent = 'held-out PSNR'; S.reportStep = 0; $('bar').firstElementChild.style.width = '0'; msg('');
+  S.t0 = performance.now(); S.timer = setInterval(tick, 200);
+  const preset = $('preset').value, iters = Math.max(0, +$('steps').value | 0), downsample = +$('ds').value, seed = +$('seed').value | 0;
+  try {
+    if (recon) await findPoses();
+    const stbn = sparse() ? { stbn_source: !S.mask ? 'white' : /\.zip$|^stbn_scalar_2Dx1Dx1D_128x128x64\.npy$/i.test(S.mask.name) ? 'nvidia' : 'file' } : {};
+    S.trainer = createTrainer({ files: S.files, preset, overrides: { iters, downsample, seed, log_every: 100, ...stbn }, stbnVolume: sparse() ? S.mask : null, onProgress, log, workers: true });
+    log(`[demo] preset ${preset}, ${iters || 'until convergence'} steps, downsample ${downsample}, seed ${seed}`);
+    await S.trainer.prepare();
+    S.app = S.trainer.app; setupView(); S.ready = true; draw();
+    $('badge').textContent = 'Live training view'; $('badge').style.display = 'block';
+    stage('train', 'run'); msg('Training. The view refreshes between steps.');
+    const r = await S.trainer.train({ yieldEvery: 10 });
+    $('fStep').textContent = r.steps.toLocaleString('en-GB'); $('fCount').textContent = fmtCount(r.count);
+    stage('evaluate', 'run'); msg('Measuring held-out views…');
+    const ev = await S.trainer.evaluate();
+    $('fPsnr').textContent = ev.psnr.toFixed(2) + ' dB'; $('lPsnr').textContent = `held-out PSNR, ${ev.perView.length} photos`;
+    for (const v of ev.perView) S.perView.set(v.camera, v.psnr);
+    for (const o of $('cam').options) { const p = S.perView.get(+o.value); if (p != null) o.textContent += ` · ${p.toFixed(2)} dB`; }
+    msg(`${r.steps} steps in ${r.seconds.toFixed(1)} s, ${fmtCount(r.count)} splats, ${ev.psnr.toFixed(2)} dB on ${ev.perView.length} held-out photos${S.app.lensFit ? `, lens strength ${S.app.lensFit.beta.toFixed(4)}` : ''}.`);
+    S.trained = true; $('export').disabled = !S.downloads; $('badge').textContent = `Trained · ${ev.psnr.toFixed(2)} dB held-out`;
+    if (!S.downloads) $('export').title = 'Saving files is not available in this view.';
+  } catch (e) { msg(e.message); log(e.stack || e.message); [...$('stages').children].forEach(li => { if (li.className === 'run') li.className = ''; }); }
+  finally { S.running = false; clearInterval(S.timer); tick(); $('stop').disabled = true; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('sample').disabled = false; refreshStart(); S.dirty = true; }
+}
+// COLMAP in the page: SIFT per photo in workers, matching on the GPU, then verification and the global mapper
+async function findPoses() {
+  const names = { features: 'SIFT features', matching: 'Matching', mapping: 'Camera poses' }, keys = { features: 'features', matching: 'matching', mapping: 'poses' };
+  let current = 'features', since = performance.now();
+  S.abort = new AbortController();
+  const said = l => {   // COLMAP's own milestones, shown while the poses are found
+    const m = /^\[colmap\] (.+) in ([\d.]+) s$/.exec(l) || /^=== (.+) ===$/.exec(l) || /^(Running .+?) \.\.\.$/.exec(l) || /^(Global bundle adjustment iteration \d \/ \d)/.exec(l);
+    if (m && current === 'mapping') msg(`Camera poses: ${m[1].replace(/^Running /, '').replace(/^./, c => c.toUpperCase())}${m[2] ? ` done in ${(+m[2]).toFixed(0)} s` : '…'}`);
+  };
+  const run = (step, features) => reconstructScene(S.photos, { pairs: $('pairs').value, verify: $('verify').value, mapper: $('mapper').value, ...step, features, signal: S.abort.signal, onLog: l => { log(`[colmap] ${l}`); said(l); }, onProgress: p => {
+    if (p.stage !== current) { stage(keys[current], 'done', (performance.now() - since) / 1000); current = p.stage; since = performance.now(); stage(keys[current], 'run'); }
+    const unit = p.stage === 'features' ? 'photos' : p.stage === 'matching' ? 'pairs' : '';
+    if (p.total > 1) { $('bar').firstElementChild.style.width = (100 * p.done / p.total).toFixed(1) + '%'; msg(`${names[p.stage]}: ${p.done.toLocaleString('en-GB')} of ${p.total.toLocaleString('en-GB')} ${unit}`); }
+    else { $('bar').firstElementChild.style.width = '0'; msg('Camera poses: verifying the matches…'); }
+  } });
+  // memory64 'auto' maps large scenes on the 64-bit build of COLMAP (up to 16 GB) and the rest on the faster 32-bit
+  // build. If mapping still runs out, the same SIFT goes through again: on the 64-bit build if it was not used, then
+  // with fewer keypoints per photo (COLMAP's max_num_features, the largest kept).
+  const wide = supportsMemory64();
+  const ladder = [4096, 2048].map(k => [{ memory64: wide, maxFeatures: k }, `Mapping again with the ${k.toLocaleString('en-GB')} largest SIFT features of each photo.`]);
+  let r = null, step = { memory64: 'auto' }, features = null;
+  for (;;) {
+    try { r = await run(step, features); break; }
+    catch (e) {
+      if (!/bad_alloc|out of memory|Aborted\(OOM\)/i.test(String(e?.message ?? e)) || !e.features) throw e;
+      let note;
+      if (wide && !e.memory64) [step, note] = [{ memory64: true }, 'Mapping again on the 64-bit build, which can address 16 GB.'];
+      else if (ladder.length) [step, note] = ladder.shift();
+      else throw e;
+      features = e.features;
+      note = `COLMAP ran out of the ${e.memory64 ? 16 : 4} GB it can address. ${note}`;
+      log(`[colmap] ${note}`); msg(note);
+      for (const k of ['matching', 'poses']) { const li = [...$('stages').children].find(x => x.dataset.k === k); if (li) { li.className = ''; li.querySelector('em').textContent = ''; } }
+      current = 'matching'; since = performance.now(); stage('matching', 'run');
+    }
+  }
+  stage('poses', 'done', (performance.now() - since) / 1000);
+  const s = r.summary;
+  log(`[colmap] ${s.verified.toLocaleString('en-GB')} of ${s.pairs.toLocaleString('en-GB')} pairs verified (${s.verify === 'neighbours' ? 'mutual best-matched partners' : 'all pairs'})${s.memory64 ? ', 64-bit build' : ''}${s.maxFeatures ? `, ${s.maxFeatures.toLocaleString('en-GB')} largest features per photo` : ''}`);
+  log(`[colmap] ${s.registered} of ${s.photos} photos posed by ${s.mapper === 'glomap' ? 'GLOMAP' : 'COLMAP'}, ${s.points.toLocaleString('en-GB')} points, ${s.keypoints.toLocaleString('en-GB')} keypoints, ${s.matches.toLocaleString('en-GB')} matches over ${s.pairs.toLocaleString('en-GB')} pairs; focal ${s.camera.focal.toFixed(1)} px${s.undistortedCamera ? ` (undistorted ${s.undistortedCamera.width}×${s.undistortedCamera.height})` : ''}; features ${s.seconds.features.toFixed(1)} s, matching ${s.seconds.matching.toFixed(1)} s, mapping ${s.seconds.mapping.toFixed(1)} s`);
+  $('sceneInfo').textContent = `${S.name}: ${s.registered} of ${s.photos} photos posed by ${s.mapper === 'glomap' ? 'GLOMAP' : 'COLMAP'}, ${s.points.toLocaleString('en-GB')} points${s.maxFeatures ? `, from the ${s.maxFeatures.toLocaleString('en-GB')} largest SIFT features of each photo to fit in memory` : ''}.`;
+  S.recon = r; S.files = r.files; $('bar').firstElementChild.style.width = '0';
+}
+['pairs', 'verify', 'mapper'].forEach(id => $(id).onchange = () => { if (S.recon) { S.recon = null; S.files = null; } });
+$('start').onclick = start;
+window.__perfgsDemo = { setFiles, setPhotos, start, state: S, zipStore, crc32, classifyFiles };   // scripted runs: hand a path -> File map to setFiles, then start()
+$('stop').onclick = () => { S.abort?.abort(); S.trainer?.stop(); $('stop').disabled = true; msg('Stopping after this step…'); };
+
+// export: the PLY, stored unchanged inside a .zip (the save allowlist has no .ply)
+const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+function crc32(u8) { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+function zipStore(entries) {   // [[name, Uint8Array], ...], stored without compression
+  const d = new Date(), time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  const parts = [], central = []; let offset = 0;
+  for (const [name, u8] of entries) {
+    const nm = new TextEncoder().encode(name), crc = crc32(u8), n = u8.length;
+    const head = (sig, cen) => { const b = new DataView(new ArrayBuffer((cen ? 46 : 30) + nm.length)); let o = 0;
+      const w16 = v => { b.setUint16(o, v, true); o += 2; }, w32 = v => { b.setUint32(o, v, true); o += 4; };
+      w32(sig); if (cen) w16(20); w16(20); w16(0); w16(0); w16(time); w16(date); w32(crc); w32(n); w32(n); w16(nm.length); w16(0);
+      if (cen) { w16(0); w16(0); w16(0); w32(0); w32(offset); }
+      new Uint8Array(b.buffer).set(nm, o); return b.buffer; };
+    const local = head(0x04034b50, false); central.push(head(0x02014b50, true));
+    parts.push(local, u8); offset += local.byteLength + n;
+  }
+  const size = central.reduce((s, c) => s + c.byteLength, 0), end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true); end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer]);
+}
+$('export').onclick = async () => {
+  if (!S.downloads || !S.trainer) return;
+  $('export').disabled = true;
+  try {
+    msg('Writing the PLY…'); const ply = new Uint8Array(await S.trainer.exportPly());
+    msg('Packing…'); await new Promise(r => setTimeout(r, 30)); const base = `${S.name}_perfgs_${$('preset').value}`, blob = zipStore([[`${base}.ply`, ply], ...(S.recon ? Object.entries(S.recon.model).map(([n, u8]) => [`sparse/0/${n}`, u8]) : [])]);
+    const r = await S.downloads.save({ filename: `${base}.zip`, data: blob });
+    msg(r.status === 'saved' ? `Saved ${base}.zip (${(blob.size / 1e6).toFixed(0)} MB).` : 'Sent.');
+  } catch (e) { msg(e?.code === 'declined' ? 'Not saved.' : `Not saved: ${e?.message || e}`); }
+  finally { $('export').disabled = false; }
+};
+(async () => {
+  for (let i = 0; i < 100 && !window.claude?.use; i++) await new Promise(r => setTimeout(r, 100));
+  try { S.downloads = window.claude?.use ? await window.claude.use('downloads') : null; } catch { S.downloads = null; }
+  if (S.downloads && S.trained && !S.running) $('export').disabled = false;
+  status();
+})();
+}
+</script>
+</body>
+</html>

@@ -267,13 +267,52 @@ export interface CentreSolver {
  * centre step -sigma y in `out.step` (4 per centre). Throws if the device's float pairs are not
  * exact in either product form.
  */
+const BLOCK = 32;
+type Pipelines = { bgl: GPUBindGroupLayout; pl: Record<"prepare" | "load" | "potrf" | "trsm" | "syrk" | "solve" | "finish", GPUComputePipeline> };
+const compiled = new WeakMap<GPUDevice, Map<string, Promise<Pipelines>>>();
+
+/**
+ * Checks the device's float pairs and compiles the solver's pipelines (in parallel), once per device
+ * and right-hand-side layout; later calls share the result. Call it ahead of time to take the
+ * compilation off the solve.
+ */
+export function prepareCentreSolver(device: GPUDevice, layout: { stride: number; offset: number }): Promise<Pipelines> {
+  let byKey = compiled.get(device);
+  if (!byKey) compiled.set(device, (byKey = new Map()));
+  const key = `${layout.stride}:${layout.offset}`;
+  let ready = byKey.get(key);
+  if (!ready) {
+    ready = (async () => {
+      const check = await checkFloatPairs(device);
+      if (!check.sum || (!check.prod[0] && !check.prod[1])) throw new Error(`float pairs are not exact on this device (${JSON.stringify(check)})`);
+      const PROD = check.prod[0] ? 0 : 1;
+      const module = device.createShaderModule({ code: WGSL });
+      const info0 = await module.getCompilationInfo();
+      const errors = info0.messages.filter((m) => m.type === "error");
+      if (errors.length) throw new Error(`WGSL: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+      const bgl = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true } },
+          ...[1, 2, 3, 4, 5, 6, 7, 8].map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } })),
+        ],
+      });
+      const layoutP = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+      const constants = { PROD, RHS_STRIDE: layout.stride, RHS_OFFSET: layout.offset, B: BLOCK };
+      const names = ["prepare", "load", "potrf", "trsm", "syrk", "solve", "finish"] as const;
+      const list = await Promise.all(names.map((entryPoint) => device.createComputePipelineAsync({ layout: layoutP, compute: { module, entryPoint, constants } })));
+      return { bgl, pl: Object.fromEntries(names.map((nm, i) => [nm, list[i]])) as Pipelines["pl"] };
+    })();
+    ready.catch(() => byKey!.delete(key));
+    byKey.set(key, ready);
+  }
+  return ready;
+}
+
 export async function createCentreSolver(
   device: GPUDevice, n: number, S: GPUBuffer, rhs: GPUBuffer, sigma: Float32Array,
   layout: { stride: number; offset: number }, out?: { yc: GPUBuffer; step: GPUBuffer },
 ): Promise<CentreSolver> {
-  const check = await checkFloatPairs(device);
-  if (!check.sum || (!check.prod[0] && !check.prod[1])) throw new Error(`float pairs are not exact on this device (${JSON.stringify(check)})`);
-  const PROD = check.prod[0] ? 0 : 1;
+  const { bgl, pl } = await prepareCentreSolver(device, layout);
   const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
   const L = device.createBuffer({ size: 8 * n * n, usage }), y = device.createBuffer({ size: 8 * n, usage });
   const nc = n / 3, own: GPUBuffer[] = [];
@@ -283,23 +322,9 @@ export async function createCentreSolver(
   for (let i = 0; i < nc; i++) wNorm2 += 1 / (sigma[i] * sigma[i]);
   const outs = out ?? { yc: device.createBuffer({ size: 4 * n, usage }), step: device.createBuffer({ size: 16 * nc, usage }) };
   if (!out) own.push(outs.yc, outs.step);
-  const bsz = 32, nb = Math.ceil(n / bsz);
+  const bsz = BLOCK, nb = Math.ceil(n / bsz);
   // One uniform slot per panel (dynamic offsets), so a whole factorisation encodes into one submit.
   const slot = 256, params = device.createBuffer({ size: slot * (nb + 1), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const module = device.createShaderModule({ code: WGSL });
-  const info0 = await module.getCompilationInfo();
-  const errors = info0.messages.filter((m) => m.type === "error");
-  if (errors.length) throw new Error(`WGSL: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-  const bgl = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true } },
-      ...[1, 2, 3, 4, 5, 6, 7, 8].map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } })),
-    ],
-  });
-  const layoutP = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
-  const constants = { PROD, RHS_STRIDE: layout.stride, RHS_OFFSET: layout.offset, B: bsz };
-  const pipe = (entryPoint: string) => device.createComputePipeline({ layout: layoutP, compute: { module, entryPoint, constants } });
-  const pl = { prepare: pipe("prepare"), load: pipe("load"), potrf: pipe("potrf"), trsm: pipe("trsm"), syrk: pipe("syrk"), solve: pipe("solve"), finish: pipe("finish") };
   const bg = device.createBindGroup({
     layout: bgl,
     entries: [{ binding: 0, resource: { buffer: params, size: 32 } }, ...[S, L, rhs, y, wb, info, outs.yc, outs.step].map((buffer, i) => ({ binding: i + 1, resource: { buffer } }))],

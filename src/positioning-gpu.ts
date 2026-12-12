@@ -4,7 +4,7 @@
 // in the same submission as the assembly; the CPU factorisation in f64 is the fallback.
 // Specification: docs/gpu-positioning.md.
 
-import { createCentreSolver, type CentreSolver } from "./centre-solve-gpu.ts";
+import { createCentreSolver, prepareCentreSolver, type CentreSolver } from "./centre-solve-gpu.ts";
 import { armijo, type PositioningProblem, type SolveSummary } from "./positioning.ts";
 
 const WGSL = /* wgsl */ `
@@ -385,6 +385,46 @@ export function buildStructure(p: PositioningProblem) {
   return { csrPt, csrCam, pairs, npairs, entries: (pairs.length - entries) / 2 };
 }
 
+const preparedPipelines = new WeakMap<GPUDevice, Promise<Record<string, any>>>();
+
+/**
+ * Compiles the solver's pipelines (in parallel) and the centre solver's, once per device; later calls
+ * share the result. The worker calls it when it gets its device, so that compilation is done before
+ * COLMAP reaches global positioning.
+ */
+export function preparePositioningGpu(device: GPUDevice) {
+  let ready = preparedPipelines.get(device);
+  if (!ready) {
+    ready = (async () => {
+      const module = device.createShaderModule({ code: WGSL });
+      const info = await module.getCompilationInfo();
+      const errors = info.messages.filter((m) => m.type === "error");
+      if (errors.length) throw new Error(`WGSL: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
+      const pipe = (entryPoint: string, constants: Record<string, number> = {}) =>
+        device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
+      const [evalCost, evalWrite, obs, point, cam, pair, backPoint, backObs, norms, update] = await Promise.all([
+        pipe("evalCost"), pipe("evalCost", { WRITE: 1 }),
+        Promise.all([0, 1, 2].map((MODE) => pipe("obsKernel", { MODE }))),
+        Promise.all([0, 1, 2].map((MODE) => pipe("pointKernel", { MODE }))),
+        Promise.all([0, 1, 2].map((MODE) => pipe("camKernel", { MODE }))),
+        pipe("pairKernel"), pipe("backPoint"), pipe("backObs"), pipe("update"), pipe("update", { WRITE: 1 }),
+        prepareCentreSolver(device, CENTRE_RHS).catch(() => null),
+      ]);
+      return { evalCost, evalWrite, obs, point, cam, pair, backPoint, backObs, norms, update };
+    })();
+    ready.catch(() => preparedPipelines.delete(device));
+    preparedPipelines.set(device, ready);
+  }
+  return ready as Promise<{
+    evalCost: GPUComputePipeline; evalWrite: GPUComputePipeline; obs: GPUComputePipeline[]; point: GPUComputePipeline[];
+    cam: GPUComputePipeline[]; pair: GPUComputePipeline; backPoint: GPUComputePipeline; backObs: GPUComputePipeline;
+    norms: GPUComputePipeline; update: GPUComputePipeline;
+  }>;
+}
+
+// The centre system's right-hand side in camOut: 12 values per centre, g_c from the tenth.
+const CENTRE_RHS = { stride: 12, offset: 9 };
+
 export interface GpuSolveOptions {
   log?: (line: string) => void;
   /** Called after the first assembly with the centre system and its right-hand side, for checks. */
@@ -433,20 +473,7 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
     sMat: buf(4 * n * n), yc: buf(4 * n),
   };
   made.push(B.params);
-  const module = device.createShaderModule({ code: WGSL });
-  const info = await module.getCompilationInfo();
-  const errors = info.messages.filter((m) => m.type === "error");
-  if (errors.length) throw new Error(`WGSL: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-  const pipe = (entryPoint: string, constants: Record<string, number> = {}) =>
-    device.createComputePipeline({ layout: "auto", compute: { module, entryPoint, constants } });
-  const P = {
-    evalCost: pipe("evalCost"), evalWrite: pipe("evalCost", { WRITE: 1 }),
-    obs: [0, 1, 2].map((MODE) => pipe("obsKernel", { MODE })),
-    point: [0, 1, 2].map((MODE) => pipe("pointKernel", { MODE })),
-    cam: [0, 1, 2].map((MODE) => pipe("camKernel", { MODE })),
-    pair: pipe("pairKernel"), backPoint: pipe("backPoint"), backObs: pipe("backObs"),
-    norms: pipe("update"), update: pipe("update", { WRITE: 1 }),
-  };
+  const P = await preparePositioningGpu(device);
   // Bind groups per pipeline, from the bindings its layout uses.
   const g1 = [B.state, B.step, B.obsIdx, B.obsDir, B.obsState, B.scal, B.aux, B.partials];
   const groups = new Map<GPUComputePipeline, GPUBindGroup[]>(), slot1 = new Map<GPUComputePipeline, GPUBindGroup>();
@@ -480,14 +507,16 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
     device.queue.writeBuffer(B.params, 256 * slot, params);
   };
   type Step = [GPUComputePipeline, number, number?, number?];   // pipeline, workgroups x, y, parameter slot
+  // One compute pass per call: WebGPU orders the dispatches of a pass and makes each one's storage
+  // writes visible to the next.
   const run = (steps: Step[], enc = device.createCommandEncoder()) => {
+    const pass = enc.beginComputePass();
     for (const [pl, x, y, slot] of steps) {
-      const pass = enc.beginComputePass();
       pass.setPipeline(pl);
       groups.get(pl)!.forEach((g, i) => pass.setBindGroup(i, i === 0 && slot === 1 ? slot1.get(pl)! : g));
       pass.dispatchWorkgroups(x, y ?? 1);
-      pass.end();
     }
+    pass.end();
     return enc;
   };
   const readback = async (enc: GPUCommandEncoder, src: GPUBuffer, bytes: number) => {
@@ -528,7 +557,7 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   let solver: CentreSolver | null = null;
   if (o.centreSolve !== "cpu") {
     try {
-      solver = await createCentreSolver(device, n, B.sMat, B.camOut, scal.slice(0, nc), { stride: 12, offset: 9 }, { yc: B.yc, step: B.step });
+      solver = await createCentreSolver(device, n, B.sMat, B.camOut, scal.slice(0, nc), CENTRE_RHS, { yc: B.yc, step: B.step });
     } catch (e) {
       o.log?.(`GPU centre solve unavailable (${e instanceof Error ? e.message : String(e)}); factorising on the CPU`);
     }

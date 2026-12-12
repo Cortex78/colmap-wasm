@@ -2,7 +2,7 @@
 // else the double-precision reference on the CPU.
 
 import { readProblem, solvePositioningCpu, writeSolution, type Heap, type SolveSummary } from "./positioning.ts";
-import { solvePositioningGpu } from "./positioning-gpu.ts";
+import { preparePositioningGpu, solvePositioningGpu } from "./positioning-gpu.ts";
 
 let device: Promise<GPUDevice | null> | null = null;
 
@@ -13,7 +13,10 @@ function gpuDevice(): Promise<GPUDevice | null> {
     const adapter = await gpu?.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) return null;
     const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;
-    return adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize, maxBufferSize } });
+    const dev = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize, maxBufferSize } });
+    // Compile the solver's pipelines now, while COLMAP is still matching and verifying.
+    preparePositioningGpu(dev).catch(() => {});
+    return dev;
   })().catch(() => null);
   return device;
 }
@@ -48,4 +51,9 @@ export async function solveInWorker(m: Heap, descriptor: number, log: (line: str
   if (!Number.isFinite(r.finalCost)) return false;
   writeSolution(m, descriptor, q);
   return true;
+}
+
+/** Gets the worker's device and starts compiling the solver's pipelines, ahead of global positioning. */
+export function warmPositioningGpu() {
+  void gpuDevice();
 }

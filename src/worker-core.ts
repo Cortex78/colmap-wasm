@@ -136,6 +136,7 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
     }
     (req.options ?? []).forEach((v, key) => check(m, m._cw_map_option(key, v)));
     positioningMode = req.options?.[8] ?? 0;
+    if (positioningMode > 0) warmPositioning?.();
     // A Promise in the JSPI builds, which can wait on an external positioning solver.
     const registered = check(m, await m._cw_map_run(req.seed));
     post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
@@ -162,12 +163,15 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
 export type PositioningSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void, mode: number) => Promise<boolean>;
 
 let positioningMode = 0;
+let warmPositioning: (() => void) | undefined;
 
 /**
  * Serves requests on this worker with the given build of COLMAP; on the JSPI builds,
- * `positioningSolver` is offered global positioning when the request enables it.
+ * `positioningSolver` is offered global positioning when the request enables it, and `warm` is
+ * called when such a request arrives (to prepare the solver while COLMAP verifies the matches).
  */
-export function serve(createModule: CreateModule, positioningSolver?: PositioningSolver) {
+export function serve(createModule: CreateModule, positioningSolver?: PositioningSolver, warm?: () => void) {
+  warmPositioning = warm;
   let instance: ColmapModule | null = null;
   const module: Promise<ColmapModule> = createModule({
     positioningSolver:

@@ -13,12 +13,15 @@ if [ "${WASM64:-0}" = 1 ]; then W64=ON; MEM="-sMEMORY64=1"; TAG=64; fi
 if [ "${SIMD:-0}" = 1 ]; then MEM="$MEM -msimd128"; TAG="$TAG-simd"; fi
 if [ "${SIMD:-0}" = 2 ]; then MEM="$MEM -msimd128 -msse4.2"; TAG="$TAG-sse"; fi
 if [ "${THREADS:-0}" = 1 ]; then MEM="$MEM -pthread"; TAG="$TAG-mt"; THR=ON; fi
+# JSPI=1: native wasm exceptions and JavaScript Promise Integration (an external positioning solver).
+EH="-fexceptions"; JSP=OFF
+if [ "${JSPI:-0}" = 1 ]; then EH="-fwasm-exceptions"; TAG="$TAG-jspi"; JSP=ON; fi
 [ -n "$TAG" ] && { P=$R/prefix$TAG; B=$R/build$TAG; }
 BOOST_INC=${BOOST_INC:-/opt/homebrew/include}
 export EMSDK_PYTHON=${PYTHON:-python3} EMSDK_QUIET=1; source $R/emsdk/emsdk_env.sh
 export PATH=$R/venv/bin:$PATH
 mkdir -p $B $P/lib $P/include $R/inc; ln -sfn $BOOST_INC/boost $R/inc/boost
-FLAGS="-O3 -fexceptions $MEM"
+FLAGS="-O3 $EH $MEM"
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$P -DCMAKE_PREFIX_PATH=$P -DCMAKE_FIND_ROOT_PATH=$P
         -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF "-DCMAKE_C_FLAGS=$FLAGS" "-DCMAKE_CXX_FLAGS=$FLAGS"
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
@@ -38,7 +41,7 @@ echo "== colmap"
 sed -e 's/${COLMAP_VERSION}/4.2.1/; s/${GIT_COMMIT_ID}/4.2.1/; s/${GIT_COMMIT_DATE}//; s/${COLMAP_VERSION_MAJOR}/4/; s/${COLMAP_VERSION_MINOR}/2/; s/${COLMAP_VERSION_PATCH}/1/' \
   $S/colmap/src/colmap/util/version.cc.in > $B/version.cc
 emcmake cmake -S $H/entry -B $B/colmap -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$P -DCMAKE_FIND_ROOT_PATH=$P \
-  "-DCMAKE_CXX_FLAGS=$FLAGS" "-DCMAKE_C_FLAGS=$FLAGS" -DCOLMAP_WASM64=$W64 -DCOLMAP_THREADS=$THR -DCOLMAP_SRC=$S/colmap -DPREFIX=$P -DBOOST_INC=$R/inc -DVERSION_CC=$B/version.cc \
+  "-DCMAKE_CXX_FLAGS=$FLAGS" "-DCMAKE_C_FLAGS=$FLAGS" -DCOLMAP_WASM64=$W64 -DCOLMAP_THREADS=$THR -DCOLMAP_JSPI=$JSP -DCOLMAP_SRC=$S/colmap -DPREFIX=$P -DBOOST_INC=$R/inc -DVERSION_CC=$B/version.cc \
   -DEigen3_DIR=$P/share/eigen3/cmake -Dglog_DIR=$P/lib/cmake/glog -DCeres_DIR=$P/lib/cmake/Ceres -DPoseLib_DIR=$P/lib/cmake/PoseLib > $B/colmap.log 2>&1
 cmake --build $B/colmap >> $B/colmap.log 2>&1 || { grep -E "error" $B/colmap.log | head -20; exit 1; }
 ls -la $B/colmap/colmap.wasm

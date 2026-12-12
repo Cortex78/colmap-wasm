@@ -30,6 +30,8 @@ jobs:
           - { name: sse, env: "SIMD=2" }
           - { name: simd-mt, env: "SIMD=1 THREADS=1" }
           - { name: 64-simd-mt, env: "WASM64=1 SIMD=1 THREADS=1" }
+          - { name: jspi, env: "JSPI=1" }
+          - { name: 64-jspi, env: "WASM64=1 JSPI=1" }
     steps:
       - uses: actions/checkout@v5
 
@@ -55,7 +57,10 @@ jobs:
         run: env ${{ matrix.env }} npm run build:wasm
 
       - name: Smoke test and mapper benchmark
-        run: set -o pipefail; BENCH=1 node test/wasm-smoke.mjs | tee smoke-${{ matrix.name }}.txt
+        run: |
+          set -o pipefail
+          F=$(node --v8-options | grep -q -- '--experimental-wasm-jspi' && echo --experimental-wasm-jspi || true)
+          BENCH=1 node $F test/wasm-smoke.mjs | tee smoke-${{ matrix.name }}.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -86,7 +91,7 @@ jobs:
 
       # The module types are the same for every variant; a variant that failed still type-checks.
       - run: |
-          for v in colmap colmap64 colmap-simd colmap-sse colmap-simd-mt colmap64-simd-mt; do
+          for v in colmap colmap64 colmap-simd colmap-sse colmap-simd-mt colmap64-simd-mt colmap-jspi colmap64-jspi; do
             [ -f wasm/$v.d.mts ] || cp wasm/colmap.d.mts wasm/$v.d.mts
           done
           ls -la wasm

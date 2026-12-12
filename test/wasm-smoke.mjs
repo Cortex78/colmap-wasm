@@ -11,6 +11,7 @@
 // for each build, thread count and positioning solver, with Ceres' time split.
 
 import { existsSync } from "node:fs";
+import { positioningCost, readProblem, solvePositioningCpu, writeSolution } from "../src/positioning.ts";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -18,6 +19,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const builds = [
   ["wasm32", "colmap-node.mjs"], ["wasm64", "colmap64-node.mjs"], ["wasm32 simd", "colmap-simd-node.mjs"], ["wasm32 sse", "colmap-sse-node.mjs"],
   ["wasm32 simd threads", "colmap-simd-mt-node.mjs"], ["wasm64 simd threads", "colmap64-simd-mt-node.mjs"],
+  ["wasm32 jspi", "colmap-jspi-node.mjs"], ["wasm64 jspi", "colmap64-jspi-node.mjs"],
 ].filter(([, f]) => existsSync(join(root, "wasm-test", f)));
 if (!builds.length) throw new Error("no build in wasm-test/: run npm run build:wasm first");
 
@@ -99,7 +101,7 @@ function ringScene(r, { cameras = 60, points = 60000, f = 600, W = 800, H = 600,
   return project(r, X, cams, { f, W, H, noise });
 }
 
-function map(m, s, options = []) {
+async function map(m, s, options = []) {
   if (m._cw_map_begin(s.W, s.H) < 0) throw new Error(m.UTF8ToString(at(m._cw_error())));
   options.forEach((v, key) => m._cw_map_option(key, v));
   s.obs.forEach(({ kp }, i) => {
@@ -115,7 +117,7 @@ function map(m, s, options = []) {
     if (m._cw_map_matches(a, b, p, ab.length / 2) < 0) throw new Error("cw_map_matches");
     m._free(p);
   }
-  const registered = m._cw_map_run(0);
+  const registered = await m._cw_map_run(0);  // a Promise in the JSPI builds
   if (registered < 0) throw new Error(m.UTF8ToString(at(m._cw_error())));
   const poses = m.HEAPF64.slice(at(m._cw_res_poses()) / 8, at(m._cw_res_poses()) / 8 + 13 * s.obs.length);
   const camera = m.HEAPF64.slice(at(m._cw_res_camera()) / 8, at(m._cw_res_camera()) / 8 + 3);
@@ -138,7 +140,7 @@ function map(m, s, options = []) {
       ratio.push(Math.hypot(...sub(est[i].C, est[j].C)) / Math.hypot(...sub(s.cams[i].C, s.cams[j].C)));
     }
   const r0 = median(ratio);
-  return { registered, points, focal: camera[0], rot: median(rot), scale: median(ratio.map((v) => Math.abs(v / r0 - 1))) };
+  return { registered, points, focal: camera[0], rot: median(rot), scale: median(ratio.map((v) => Math.abs(v / r0 - 1))), poses };
 }
 
 const bench = process.env.BENCH === "1";
@@ -150,7 +152,18 @@ for (const [label, file] of builds) {
   console.log(`--- ${label} (${file})`);
   const { default: createModule } = await import(pathToFileURL(join(root, "wasm-test", file)).href);
   let log = [];
-  const m = await createModule({ print: () => {}, printErr: (s) => log.push(s) });
+  // JSPI builds: the external positioning solver, by mode: "probe" reads the problem, records its
+  // initial cost and declines; "cpu" solves it with the double-precision reference.
+  let mode = "probe", external = null, m = null;
+  const positioningSolver = async (desc) => {
+    const p = readProblem(m, desc);
+    external = { initial: positioningCost(p), centres: p.centers.length / 3, points: p.points.length / 3, obs: p.scales.length };
+    if (mode !== "cpu") return false;
+    Object.assign(external, solvePositioningCpu(p));
+    writeSolution(m, desc, p);
+    return true;
+  };
+  m = await createModule({ print: () => {}, printErr: (s) => log.push(s), positioningSolver });
   const r = rng(7);
 
   // SIFT on 640 × 480 grey blobs.
@@ -173,11 +186,45 @@ for (const [label, file] of builds) {
   // Mapping a known scene, then with at most 300 tracks.
   const s = scene(r);
   for (const [what, options] of [["default", []], ["300 tracks", [300]]]) {
-    const t = performance.now(), q = map(m, s, options);
+    const t = performance.now(), q = await map(m, s, options);
     ok(q.registered === s.cams.length, `${what}: ${q.registered} of ${s.cams.length} cameras, ${q.points} points, ${((performance.now() - t) / 1000).toFixed(1)} s`);
     ok(Math.abs(q.focal / s.f - 1) < 0.02, `${what}: focal ${q.focal.toFixed(1)} (true ${s.f})`);
     ok(q.rot < 0.5, `${what}: median relative rotation error ${q.rot.toFixed(3)} deg`);
     ok(q.scale < 0.01, `${what}: median camera distance error ${(100 * q.scale).toFixed(3)} %`);
+  }
+
+  if (label.includes("jspi")) {
+    // Ceres' brief report of the positioning solve: initial and final cost.
+    const ceres = () => {
+      const at = log.findIndex((l) => /Solving the global positioner problem$/.test(l.trim()));
+      const line = log.slice(at).find((l) => /Initial cost/.test(l)) ?? "";
+      const num = (what) => Number((line.match(new RegExp(`${what}: ([-+0-9.e]+)`)) ?? [])[1]);
+      return { initial: num("Initial cost"), final: num("Final cost") };
+    };
+    for (const [what, sc] of [["small scene", s], ...(bench ? [["bench scene", benchScene]] : [])]) {
+      log = []; external = null;
+      let t = performance.now();
+      const base = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const tCeres = (performance.now() - t) / 1000, cr = ceres();
+      log = []; external = null; mode = "probe";
+      const probed = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+      ok(external !== null, `${what}: problem offered to the external solver (${external?.centres} centres, ${external?.points} points, ${external?.obs} observations)`);
+      ok(probed.poses.every((v, i) => v === base.poses[i]), `${what}: declined, the same poses as Ceres alone`);
+      const rel = Math.abs(external.initial / cr.initial - 1);
+      ok(rel < 1e-12, `${what}: initial cost ${external.initial} in JavaScript, ${cr.initial} in Ceres (relative difference ${rel.toExponential(2)})`);
+      log = []; external = null; mode = "cpu";
+      t = performance.now();
+      const solved = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+      const tCpu = (performance.now() - t) / 1000;
+      mode = "probe";
+      ok(solved.registered === base.registered && solved.rot < 2 * base.rot + 0.01 && solved.scale < 2 * base.scale + 1e-4,
+        `${what}: CPU reference solver: ${solved.registered} cameras, rot ${solved.rot.toFixed(4)} deg (Ceres ${base.rot.toFixed(4)}), ` +
+        `dist ${(100 * solved.scale).toFixed(4)} % (Ceres ${(100 * base.scale).toFixed(4)} %)`);
+      const frel = Math.abs(external.finalCost / cr.final - 1);
+      ok(frel < 1e-3 || external.finalCost < cr.final,
+        `${what}: positioning cost ${external.initialCost} -> ${external.finalCost} in ${external.iterations} iterations (${external.termination}); ` +
+        `Ceres ${cr.initial} -> ${cr.final}; mapper ${tCpu.toFixed(1)} s against ${tCeres.toFixed(1)} s`);
+    }
   }
 
   if (bench) {
@@ -190,7 +237,7 @@ for (const [label, file] of builds) {
       log = [];
       const t = performance.now();
       let q;
-      try { q = map(m, benchScene, [0, 0, 0, 0, 0, 1, threads, solver]); }
+      try { q = await map(m, benchScene, [0, 0, 0, 0, 0, 1, threads, solver]); }
       catch (e) {
         ok(false, `bench ${label}: ${threads} thread(s), solver ${solver}: ${e.message}; wasm memory ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB; last log lines:\n  ${log.slice(-15).join("\n  ")}`);
         break;

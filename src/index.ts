@@ -1,4 +1,4 @@
-export { estimatePoses, extractFeatures, reconstruct, defaultWorkers, supportsMemory64, supportsThreads, positioningSolvers } from "./estimate.ts";
+export { estimatePoses, extractFeatures, reconstruct, defaultWorkers, supportsMemory64, supportsThreads, supportsJSPI, positioningSolvers } from "./estimate.ts";
 export type { Variant } from "./estimate.ts";
 export type { EstimateOptions, EstimateResult, ExtractOptions, MapOptions } from "./estimate.ts";
 export { SiftMatcher } from "./sift-matcher.ts";

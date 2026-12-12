@@ -31,6 +31,14 @@ if(COLMAP_THREADS)
     list(APPEND MEMORY_FLAGS -sMALLOC=mimalloc)
   endif()
 endif()
+# JSPI: native wasm exceptions (no JavaScript frame between cw_map_run and an async import) and
+# JavaScript Promise Integration, so global positioning can wait on a WebGPU solver (Chrome 137+).
+option(COLMAP_JSPI "Build with JSPI and wasm exceptions" OFF)
+set(EH_FLAG -fexceptions)
+if(COLMAP_JSPI)
+  set(EH_FLAG -fwasm-exceptions)
+  set(JSPI_FLAGS -sJSPI -sJSPI_EXPORTS=cw_map_run)
+endif()
 # Exports that take or return pointers: in wasm64 these convert BigInt <-> Number,
 # in wasm32 pointer results above 2 GB come back unsigned.
 set(POINTER_SIGS "SIGNATURE_CONVERSIONS=cw_error:p,cw_extract:_p__,cw_keypoints:p,cw_descriptors:p,cw_map_image:_pp_,cw_map_matches:___p_,cw_res_camera:p,cw_res_poses:p,cw_res_points:p,cw_res_tracks:p")
@@ -59,26 +67,29 @@ target_compile_definitions(colmap_vlfeat PUBLIC VL_DISABLE_AVX VL_DISABLE_SSE2 V
 add_library(colmap_wasm STATIC ${SRCS})
 target_include_directories(colmap_wasm PUBLIC ${COLMAP_SRC}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${BOOST_INC} ${PREFIX}/include)
 target_compile_definitions(colmap_wasm PUBLIC COLMAP_HASH_STD COLMAP_NO_CHOLMOD GLOG_VERSION_MAJOR=0 GLOG_VERSION_MINOR=7 GLOG_USE_GLOG_EXPORT)
+if(COLMAP_JSPI)
+  target_compile_definitions(colmap_wasm PUBLIC COLMAP_WASM_JSPI)
+endif()
 target_link_libraries(colmap_wasm PUBLIC colmap_vlfeat Ceres::ceres PoseLib::PoseLib glog::glog Eigen3::Eigen ${PREFIX}/lib/libsqlite3.a)
 
 add_executable(colmap_gm main.cc)
 target_link_libraries(colmap_gm colmap_wasm)
 target_link_options(colmap_gm PRIVATE -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sNODERAWFS=1
-  -sEXIT_RUNTIME=1 -sSTACK_SIZE=8MB -fexceptions)
+  -sEXIT_RUNTIME=1 -sSTACK_SIZE=8MB ${EH_FLAG})
 
 add_executable(colmap_sift sift_main.cc)
 # Node tools are CommonJS: .cjs, so a "type": "module" package.json doesn't turn them into ES modules.
 set_target_properties(colmap_gm colmap_sift PROPERTIES SUFFIX ".cjs")
 target_link_libraries(colmap_sift colmap_wasm)
 target_link_options(colmap_sift PRIVATE -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sNODERAWFS=1
-  -sEXIT_RUNTIME=1 -sSTACK_SIZE=8MB -fexceptions)
+  -sEXIT_RUNTIME=1 -sSTACK_SIZE=8MB ${EH_FLAG})
 
 # Browser build: ES module for a Web Worker (src/worker.ts).
 add_executable(colmap_web web.cc)
 target_link_libraries(colmap_web colmap_wasm)
 set_target_properties(colmap_web PROPERTIES OUTPUT_NAME colmap SUFFIX ".mjs")
 target_link_options(colmap_web PRIVATE -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker
-  -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sSTACK_SIZE=8MB -fexceptions -sFILESYSTEM=0
+  -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sSTACK_SIZE=8MB ${EH_FLAG} ${JSPI_FLAGS} -sFILESYSTEM=0
   -sEXPORTED_FUNCTIONS=${WEB_EXPORTS} -s${POINTER_SIGS}
   -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,HEAP32,HEAPU32,UTF8ToString,stringToNewUTF8)
 
@@ -87,6 +98,6 @@ add_executable(colmap_web_node web.cc)
 target_link_libraries(colmap_web_node colmap_wasm)
 set_target_properties(colmap_web_node PROPERTIES OUTPUT_NAME colmap-node SUFFIX ".mjs")
 target_link_options(colmap_web_node PRIVATE -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=node
-  -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sSTACK_SIZE=8MB -fexceptions -sFILESYSTEM=0
+  -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sSTACK_SIZE=8MB ${EH_FLAG} ${JSPI_FLAGS} -sFILESYSTEM=0
   -sEXPORTED_FUNCTIONS=${WEB_EXPORTS} -s${POINTER_SIGS}
   -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,HEAP32,HEAPU32,UTF8ToString,stringToNewUTF8)

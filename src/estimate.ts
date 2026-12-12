@@ -8,14 +8,24 @@ import { SiftMatcher } from "./sift-matcher.ts";
 import type { Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
 
 /** Builds of COLMAP (see native/build.sh): 64 = Memory64, simd = 128-bit SIMD, mt = pthreads. */
-export type Variant = "" | "64" | "-simd" | "-simd-mt" | "64-simd-mt";
+export type Variant = "" | "64" | "-simd" | "-simd-mt" | "64-simd-mt" | "-jspi" | "64-jspi";
 const buildWorkers: Record<Variant, () => Worker> = {
   "": () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
   "64": () => new Worker(new URL("./worker64.js", import.meta.url), { type: "module" }),
   "-simd": () => new Worker(new URL("./worker-simd.js", import.meta.url), { type: "module" }),
   "-simd-mt": () => new Worker(new URL("./worker-simd-mt.js", import.meta.url), { type: "module" }),
   "64-simd-mt": () => new Worker(new URL("./worker64-simd-mt.js", import.meta.url), { type: "module" }),
+  "-jspi": () => new Worker(new URL("./worker-jspi.js", import.meta.url), { type: "module" }),
+  "64-jspi": () => new Worker(new URL("./worker64-jspi.js", import.meta.url), { type: "module" }),
 };
+
+/**
+ * Whether the `-jspi` builds run here: they need JavaScript Promise Integration
+ * (Chrome 137+), through which global positioning can wait on a GPU solver.
+ */
+export function supportsJSPI(): boolean {
+  return typeof (WebAssembly as unknown as { Suspending?: unknown }).Suspending === "function";
+}
 
 /**
  * Whether the threaded builds can run here: they share their memory between
@@ -149,6 +159,8 @@ export interface MapOptions {
   positioningOrdering?: boolean;
   /** Ceres full reports (time per solver stage) and COLMAP's detailed log. */
   verbose?: boolean;
+  /** `-jspi` builds: offer global positioning to the worker's external solver (see worker-jspi.ts). */
+  externalPositioning?: boolean;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -173,12 +185,14 @@ export async function reconstruct(
   const variant: Variant = options.variant ?? (wide ? "64" : "");
   if (variant.endsWith("-mt") && !supportsThreads()) throw new Error("The threaded builds need a cross-origin isolated page (COOP and COEP headers).");
   if (variant.startsWith("64") && !supportsMemory64()) throw new Error("This browser has no wasm64 (Memory64).");
+  if (variant.endsWith("-jspi") && !supportsJSPI()) throw new Error("The -jspi builds need JavaScript Promise Integration (Chrome 137+).");
   const w = buildWorkers[variant]();
   // Keys as native/entry/web.cc MapOption.
   const solver = options.positioningSolver ? positioningSolvers.indexOf(options.positioningSolver) + 1 : 0;
   const mapOptions = [
     options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations,
     options.positioningOrdering ? 1 : 0, options.verbose ? 1 : 0, options.threads, solver,
+    options.externalPositioning ? 1 : 0,
   ].map((v) => v ?? 0);
   let r: MapMessage;
   try {
@@ -256,10 +270,10 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose } = options;
+  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning } = options;
   const reconstruction = await reconstruct(names, features, matches, {
     seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
-    variant, threads, positioningSolver, positioningOrdering, verbose, onLog: options.onLog, signal,
+    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, onLog: options.onLog, signal,
   });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };

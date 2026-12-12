@@ -53,7 +53,7 @@ mkdirSync(out, { recursive: true });
 // build tree: colmap{64}{-simd|-sse}{-mt}.{mjs,wasm}.
 const flag = (k) => process.env[k] === "1";
 const simd = { 1: "-simd", 2: "-sse" }[process.env.SIMD] ?? "";
-const tag = (flag("WASM64") ? "64" : "") + simd + (flag("THREADS") ? "-mt" : "");
+const tag = (flag("WASM64") ? "64" : "") + simd + (flag("THREADS") ? "-mt" : "") + (flag("JSPI") ? "-jspi" : "");
 const built = join(work, `build${tag}`, "colmap");
 const name = `colmap${tag}`;
 // The glue loads its .wasm (and, with threads, starts its workers from itself) by name.
@@ -89,7 +89,8 @@ for (const types of new Set(["colmap.d.mts", "colmap64.d.mts", `${name}.d.mts`])
   _cw_map_option(key: number, value: number): number;
   _cw_map_image(name: number, keypoints: number, n: number): number;
   _cw_map_matches(a: number, b: number, matches: number, n: number): number;
-  _cw_map_run(seed: number): number;
+  /** A Promise in the JSPI builds. */
+  _cw_map_run(seed: number): number | Promise<number>;
   _cw_res_camera(): number;
   _cw_res_poses(): number;
   _cw_res_num_points(): number;
@@ -105,6 +106,8 @@ export default function createModule(options?: {
   printErr?: (s: string) => void;
   onAbort?: (what: unknown) => void;
   locateFile?: (path: string, prefix: string) => string;
+  /** JSPI builds: solves the positioning problem at a descriptor address (native/entry/web.cc). */
+  positioningSolver?: (descriptor: number) => Promise<boolean>;
 }): Promise<ColmapModule>;
 `,
 );

@@ -101,7 +101,7 @@ async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, 
   return { kind: "features", id, width: W, height: H, count: keep.length, ...out };
 }
 
-function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): MapMessage {
+async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Promise<MapMessage> {
   forwardLogs = true;
   check(m, m._cw_map_begin(req.width, req.height));
   try {
@@ -135,7 +135,8 @@ function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Map
       }
     }
     (req.options ?? []).forEach((v, key) => check(m, m._cw_map_option(key, v)));
-    const registered = check(m, m._cw_map_run(req.seed));
+    // A Promise in the JSPI builds, which can wait on an external positioning solver.
+    const registered = check(m, await m._cw_map_run(req.seed));
     post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
     const nPts = m._cw_res_num_points();
     return {
@@ -152,15 +153,27 @@ function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Map
   }
 }
 
-/** Serves requests on this worker with the given build of COLMAP. */
-export function serve(createModule: CreateModule) {
+/** Solves the positioning problem at a descriptor address (native/entry/web.cc); false declines. */
+export type PositioningSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void) => Promise<boolean>;
+
+/**
+ * Serves requests on this worker with the given build of COLMAP; on the JSPI builds,
+ * `positioningSolver` is offered global positioning when the request enables it.
+ */
+export function serve(createModule: CreateModule, positioningSolver?: PositioningSolver) {
+  let instance: ColmapModule | null = null;
   const module: Promise<ColmapModule> = createModule({
+    positioningSolver:
+      positioningSolver &&
+      (async (descriptor: number) =>
+        instance ? positioningSolver(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text })) : false),
     print: (s) => forwardLogs && post({ kind: "log", text: s }),
     // glog lines: "I20261019 07:45:00.123 1 file.cc:123] text"
     printErr: (s) => forwardLogs && post({ kind: "log", text: s.replace(/^[IWEF]\d{8} [\d:.]+\s+\d+ [^\]]+\] /, "") }),
     // COLMAP CHECK failures and wasm traps end here (the call then throws).
     onAbort: (what) => post({ kind: "log", text: `COLMAP aborted: ${what}` }),
   });
+  module.then((m) => (instance = m));
   self.onmessage = (ev: MessageEvent<WorkerRequest>) => handle(module, ev);
 }
 
@@ -172,7 +185,7 @@ async function handle(module: Promise<ColmapModule>, ev: MessageEvent<WorkerRequ
       const r = await extract(m, req.data, req.mask, req.id);
       post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer]);
     } else {
-      const r = map(m, req);
+      const r = await map(m, req);
       post(r, [r.camera.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);
     }
   } catch (e) {

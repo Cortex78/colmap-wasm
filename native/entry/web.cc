@@ -75,7 +75,8 @@ enum MapOption : int {
   kVerbose = 5,                       // > 0: Ceres full reports (time per stage) in the log
   kNumThreads = 6,                    // threads for verification and the mapper (threaded builds)
   kPositioningSolver = 7,             // 1 SPARSE_SCHUR, 2 ITERATIVE_SCHUR, 3 CGNR, 4 SPARSE_NORMAL_CHOLESKY
-  kNumMapOptions = 8,
+  kPositioningExternal = 8,           // > 0: offer the positioning problem to Module.positioningSolver (JSPI builds)
+  kNumMapOptions = 9,
 };
 
 double g_map_options[kNumMapOptions];
@@ -90,6 +91,30 @@ int Threads() {
 #endif
   return g_map_options[kNumThreads] > 0 ? static_cast<int>(g_map_options[kNumThreads]) : fallback;
 }
+
+#ifdef COLMAP_WASM_JSPI
+// Offers the positioning problem to Module.positioningSolver(descriptor) in the worker, suspending
+// wasm (JavaScript Promise Integration) while it runs; resolves to 1 if it solved the problem. The
+// descriptor holds doubles: centres, points, observations, fixed scale, Huber parameter, scale
+// bound, iterations, function tolerance, then the addresses of centers, points, scales (f64),
+// obs_center, obs_point (u32), obs_dir, obs_weight (f64).
+EM_ASYNC_JS(int, cw_positioning_js, (const double* desc), {
+  const solver = Module["positioningSolver"];
+  if (!solver) return 0;
+  return (await solver(Number(desc))) ? 1 : 0;
+});
+
+bool PositionExternally(GlobalPositioningProblem& p) {
+  const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
+  const double desc[15] = {
+      static_cast<double>(p.centers.size() / 3), static_cast<double>(p.points.size() / 3),
+      static_cast<double>(p.scales.size()), static_cast<double>(p.fixed_scale), p.loss_scale,
+      p.scale_lower_bound, static_cast<double>(p.max_num_iterations), p.function_tolerance,
+      addr(p.centers.data()), addr(p.points.data()), addr(p.scales.data()), addr(p.obs_center.data()),
+      addr(p.obs_point.data()), addr(p.obs_dir.data()), addr(p.obs_weight.data())};
+  return cw_positioning_js(desc) == 1;
+}
+#endif
 
 }  // namespace
 
@@ -265,6 +290,9 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
         default: break;  // SPARSE_SCHUR
       }
     }
+#ifdef COLMAP_WASM_JSPI
+    if (g_map_options[kPositioningExternal] > 0) options.mapper.global_positioning.external_solver = PositionExternally;
+#endif
     FLAGS_v = g_map_options[kVerbose] > 0 ? 2 : 0;
     const auto set = [](MapOption key, int* field) {
       if (g_map_options[key] > 0) *field = static_cast<int>(g_map_options[key]);

@@ -1,22 +1,162 @@
 diff --git a/src/colmap/estimators/global_positioning.cc b/src/colmap/estimators/global_positioning.cc
-index dac8674f..7df2acf9 100644
+index dac8674f..46e12e21 100644
 --- a/src/colmap/estimators/global_positioning.cc
 +++ b/src/colmap/estimators/global_positioning.cc
-@@ -416,7 +416,8 @@ void GlobalPositioner::ParameterizeVariables(Reconstruction& reconstruction) {
+@@ -7,6 +7,9 @@
+ #include "colmap/util/misc.h"
+ #include "colmap/util/threading.h"
+ 
++#include <algorithm>
++#include <unordered_map>
++
+ namespace colmap {
+ namespace {
+ 
+@@ -56,6 +59,11 @@ bool GlobalPositioner::Solve(const PoseGraph& pose_graph,
+   // constant if desired
+   ParameterizeVariables(reconstruction);
+ 
++  if (options_.external_solver && !has_rig_terms_ && SolveExternally()) {
++    ConvertBackResults(reconstruction);
++    return true;
++  }
++
+   LOG(INFO) << "Solving the global positioner problem";
+ 
+   ceres::Solver::Summary summary;
+@@ -83,6 +91,8 @@ void GlobalPositioner::SetupProblem(const PoseGraph& pose_graph,
+ 
+   // Clear temporary storage from previous runs.
+   frame_centers_.clear();
++  external_observations_.clear();
++  has_rig_terms_ = false;
+   cams_in_rig_.clear();
+ 
+   // Allocate enough memory for the scales. One for each residual.
+@@ -220,8 +230,15 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
+                                  frame_centers_[image.FrameId()].data(),
+                                  point3D.xyz.data(),
+                                  &scale);
++      external_observations_.push_back(
++          {frame_centers_[image.FrameId()].data(),
++           point3D.xyz.data(),
++           &scale,
++           cam_from_point3D_dir,
++           camera.has_prior_focal_length ? 1.0 : 0.5});
+     } else {
+       // If the image is part of a camera rig, use the RigBATA error.
++      has_rig_terms_ = true;
+ 
+       const rig_t rig_id = image.FramePtr()->RigId();
+       Rig& rig = reconstruction.Rig(rig_id);
+@@ -416,7 +433,57 @@ void GlobalPositioner::ParameterizeVariables(Reconstruction& reconstruction) {
    // Do not use iterative solvers, for its suboptimal performance.
    // TODO: Investigate whether the direct solver should be chosen
    // adaptively based on problem scale.
 -  options_.solver_options.linear_solver_type = ceres::SPARSE_SCHUR;
 +  options_.solver_options.linear_solver_type = options_.linear_solver_type;
 +  options_.solver_options.preconditioner_type = options_.preconditioner_type;
++}
++
++bool GlobalPositioner::SolveExternally() {
++  GlobalPositioningProblem problem;
++  std::unordered_map<double*, uint32_t> center_index, point_index;
++  const size_t n = external_observations_.size();
++  problem.obs_center.reserve(n);
++  problem.obs_point.reserve(n);
++  problem.obs_dir.reserve(3 * n);
++  problem.obs_weight.reserve(n);
++  problem.scales.reserve(n);
++  const auto index = [](std::unordered_map<double*, uint32_t>& map,
++                        std::vector<double>& values,
++                        double* block) {
++    const auto [it, inserted] =
++        map.emplace(block, static_cast<uint32_t>(map.size()));
++    if (inserted) values.insert(values.end(), block, block + 3);
++    return it->second;
++  };
++  for (const ExternalObservation& obs : external_observations_) {
++    problem.obs_center.push_back(index(center_index, problem.centers, obs.center));
++    problem.obs_point.push_back(index(point_index, problem.points, obs.point));
++    problem.obs_dir.insert(problem.obs_dir.end(), obs.dir.data(), obs.dir.data() + 3);
++    problem.obs_weight.push_back(obs.weight);
++    problem.scales.push_back(*obs.scale);
++  }
++  // ParameterizeVariables holds the first scale constant.
++  problem.fixed_scale = n > 0 ? 0 : -1;
++  problem.loss_scale = options_.loss_function_scale;
++  problem.max_num_iterations = options_.solver_options.max_num_iterations;
++  problem.function_tolerance = options_.solver_options.function_tolerance;
++
++  LOG(INFO) << "Solving the global positioner problem externally: "
++            << center_index.size() << " centres, " << point_index.size()
++            << " points, " << n << " observations";
++  if (!options_.external_solver(problem)) {
++    LOG(INFO) << "The external solver declined; solving with Ceres";
++    return false;
++  }
++  for (const auto& [block, i] : center_index) {
++    std::copy_n(problem.centers.data() + 3 * i, 3, block);
++  }
++  for (const auto& [block, i] : point_index) {
++    std::copy_n(problem.points.data() + 3 * i, 3, block);
++  }
++  for (size_t k = 0; k < n; ++k) {
++    *external_observations_[k].scale = problem.scales[k];
++  }
++  return true;
  }
  
  void GlobalPositioner::ConvertBackResults(Reconstruction& reconstruction) {
 diff --git a/src/colmap/estimators/global_positioning.h b/src/colmap/estimators/global_positioning.h
-index 29deba6f..48927b8b 100644
+index 29deba6f..cb7e4afd 100644
 --- a/src/colmap/estimators/global_positioning.h
 +++ b/src/colmap/estimators/global_positioning.h
-@@ -45,6 +45,11 @@ struct GlobalPositionerOptions {
+@@ -4,12 +4,32 @@
+ #include "colmap/scene/reconstruction.h"
+ #include "colmap/util/hash_containers.h"
+ 
++#include <cstdint>
++#include <functional>
+ #include <string>
++#include <vector>
+ 
+ #include <ceres/ceres.h>
+ 
+ namespace colmap {
+ 
++// The positioning problem as flat arrays, for a solver outside Ceres. The solver
++// reads the start in centers, points and scales and writes its solution there.
++struct GlobalPositioningProblem {
++  std::vector<double> centers;         // 3 per frame centre
++  std::vector<double> points;          // 3 per point
++  std::vector<double> scales;          // 1 per observation
++  std::vector<uint32_t> obs_center;    // per observation: index into centers
++  std::vector<uint32_t> obs_point;     // per observation: index into points
++  std::vector<double> obs_dir;         // per observation: unit ray in the world frame, 3 values
++  std::vector<double> obs_weight;      // per observation: loss weight (1, or 0.5 without a prior focal length)
++  int fixed_scale = 0;                 // the scale held constant (gauge), -1 for none
++  double loss_scale = 0.1;             // Huber parameter
++  double scale_lower_bound = 1e-5;
++  int max_num_iterations = 100;
++  double function_tolerance = 1e-5;
++};
++
+ struct GlobalPositionerOptions {
+   // Whether to initialize the camera and track positions randomly.
+   bool generate_random_positions = true;
+@@ -38,6 +58,10 @@ struct GlobalPositionerOptions {
+   // If >= 0, uses deterministic seeding with the given value.
+   int random_seed = -1;
+ 
++  // Solver used in place of Ceres when set (and the problem has no rig terms).
++  // Returns false to decline, in which case Ceres solves the problem.
++  std::function<bool(GlobalPositioningProblem&)> external_solver;
++
+   // Scaling factor for the loss function
+   double loss_function_scale = 0.1;
+ 
+@@ -45,6 +69,11 @@ struct GlobalPositionerOptions {
    // Disable for deterministic behavior when using a fixed random seed.
    bool use_parameter_block_ordering = true;
  
@@ -28,6 +168,27 @@ index 29deba6f..48927b8b 100644
    // The options for the solver
    ceres::Solver::Options solver_options;
  
+@@ -107,6 +136,20 @@ class GlobalPositioner {
+   // Auxiliary scale variables.
+   std::vector<double> scales_;
+ 
++  // Observations recorded for an external solver: parameter blocks, ray, loss weight.
++  struct ExternalObservation {
++    double* center;
++    double* point;
++    double* scale;
++    Eigen::Vector3d dir;
++    double weight;
++  };
++  std::vector<ExternalObservation> external_observations_;
++  bool has_rig_terms_ = false;
++
++  // Hands the problem to options_.external_solver; true if it solved it.
++  bool SolveExternally();
++
+   // Temporary storage for frame centers (world coordinates) during
+   // optimization. This allows keeping RigFromWorld().translation() in
+   // cam_from_world convention.
 diff --git a/src/colmap/sfm/global_mapper.cc b/src/colmap/sfm/global_mapper.cc
 index db8ecbee..014eea0a 100644
 --- a/src/colmap/sfm/global_mapper.cc

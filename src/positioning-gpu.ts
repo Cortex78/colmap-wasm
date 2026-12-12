@@ -4,7 +4,8 @@
 // in the same submission as the assembly; the CPU factorisation in f64 is the fallback.
 // Specification: docs/gpu-positioning.md.
 
-import { createCentreSolver, prepareCentreSolver, type CentreSolver } from "./centre-solve-gpu.ts";
+import { centrePenalty, createCentreSolver, prepareCentreSolver, translationWeights, type CentreSolver } from "./centre-solve-gpu.ts";
+import { centreMatrixF64, centreErrors, choleskyLower, refineReference, solveLower } from "./centre-reference.ts";
 import { armijo, type PositioningProblem, type SolveSummary } from "./positioning.ts";
 
 const WGSL = /* wgsl */ `
@@ -431,8 +432,10 @@ export interface GpuSolveOptions {
   debug?: (S: Float64Array, gc: Float64Array) => void;
   /** Where the centre system is factorised: on the GPU in double-float (default), or on the CPU in f64. */
   centreSolve?: "gpu" | "cpu";
-  /** Also solve each centre system on the CPU and record the largest relative difference of the solutions. */
+  /** Also solve each centre system on the CPU and measure both solutions against a reference refined in double-double. */
   check?: boolean;
+  /** Steps of iterative refinement of each GPU centre solve, with residuals in quad-float (default 1). */
+  centreRefine?: number;
 }
 
 /** The solver of solvePositioningCpu with its heavy stages on `device`; writes the solution into `p`. */
@@ -557,17 +560,21 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   let solver: CentreSolver | null = null;
   if (o.centreSolve !== "cpu") {
     try {
-      solver = await createCentreSolver(device, n, B.sMat, B.camOut, scal.slice(0, nc), CENTRE_RHS, { yc: B.yc, step: B.step });
+      solver = await createCentreSolver(device, n, B.sMat, B.camOut, scal.slice(0, nc), CENTRE_RHS, { yc: B.yc, step: B.step }, o.centreRefine ?? 1);
     } catch (e) {
       o.log?.(`GPU centre solve unavailable (${e instanceof Error ? e.message : String(e)}); factorising on the CPU`);
     }
   }
   // The centre system on the CPU in f64 (the reference, and the fallback when a GPU pivot fails).
-  const cpuCentre = async () => {
+  // The penalty as both paths form it: mu = 1e-6 * mean(diag S) (from the GPU when it computed it),
+  // a = f32(mu * invW2), entries a * f32(w_i w_j) on one axis.
+  const tw = translationWeights(scal.subarray(0, nc));
+  let lastS: Float32Array | null = null, lastG: Float64Array | null = null, lastA = 0;
+  const cpuCentre = async (muGpu?: number) => {
     const S = await readback(device.createCommandEncoder(), B.sMat, 4 * n * n);
     const camOut = await readback(device.createCommandEncoder(), B.camOut, 48 * nc);
     let tr = 0;
-    for (let r = 0; r < n; r++) { for (let c = 0; c <= r; c++) Sd[r * n + c] = 0.5 * (S[r * n + c] + S[c * n + r]); tr += Sd[r * n + r]; }
+    for (let r = 0; r < n; r++) tr += S[r * n + r];
     const gc = new Float64Array(n);
     for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) gc[3 * i + e] = camOut[12 * i + 9 + e];
     if (iterations === 1 && o.debug) {
@@ -575,11 +582,15 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) full[r * n + c] = S[r * n + c];
       o.debug(full, gc);
     }
-    const ok = cholesky(Sd, n, 1e-6 * tr / n, sigC);
-    if (ok) solveCholesky(Sd, n, gc, ycd);
+    const a = centrePenalty(muGpu ?? 1e-6 * tr / n, tw.invW2);
+    centreMatrixF64(S, n, tw.w, a, Sd);
+    lastS = S; lastG = gc; lastA = a;
+    const ok = choleskyLower(Sd, n);
+    if (ok) solveLower(Sd, n, gc, ycd);
     return ok;
   };
-  let fallbacks = 0, checked = 0, checkMax = 0, tLine = 0;
+  let fallbacks = 0, checked = 0, tLine = 0;
+  const worst = { gpu: 0, gpuFree: 0, f64: 0, f64Free: 0, diff: 0, steps: 0 };
 
   let radius = 1e4, decreaseFactor = 2, reuseDiagonal = false, oneSuccess = false;
   let iterations = 0, successful = 0, termination = "NO_CONVERGENCE (maximum iterations)";
@@ -658,12 +669,18 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
           stepNow = r.slice(atStep, atStep + 4 * nc);
         } else fallbacks++;
         tAssemble += performance.now() - ta;
-        if (gpuOk && o.check && (await cpuCentre())) {
-          // The double-float solution (hi, lo) against the f64 one.
-          const yg = await readback(device.createCommandEncoder(), solver.y, 8 * n);
+        if (gpuOk && o.check && (await cpuCentre(r[atInfo + 1]))) {
+          // Both solutions of the same matrix against a reference refined in double-double.
+          const yf = await readback(device.createCommandEncoder(), solver.y, 8 * n);
+          const yg = new Float64Array(n);
           let dn = 0, xn = 0;
-          for (let i = 0; i < n; i++) { dn = Math.max(dn, Math.abs(yg[2 * i] + yg[2 * i + 1] - ycd[i])); xn = Math.max(xn, Math.abs(ycd[i])); }
-          checkMax = Math.max(checkMax, dn / xn); checked++;
+          for (let i = 0; i < n; i++) { yg[i] = yf[2 * i] + yf[2 * i + 1]; dn = Math.max(dn, Math.abs(yg[i] - ycd[i])); xn = Math.max(xn, Math.abs(ycd[i])); }
+          const ref = refineReference(lastS!, n, tw.w, lastA, lastG!, Sd, ycd);
+          const eg = centreErrors(yg, ref, tw.w), ef = centreErrors(ycd, ref, tw.w);
+          worst.gpu = Math.max(worst.gpu, eg.all); worst.gpuFree = Math.max(worst.gpuFree, eg.translationFree);
+          worst.f64 = Math.max(worst.f64, ef.all); worst.f64Free = Math.max(worst.f64Free, ef.translationFree);
+          worst.diff = Math.max(worst.diff, dn / xn); worst.steps = Math.max(worst.steps, ref.steps);
+          checked++;
         }
       } else {
         device.queue.submit([enc.finish()]);
@@ -720,45 +737,13 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
     solver?.destroy();
   }
   if (solver) o.log?.(`GPU centre solve: ${iterations} systems of ${n}, ${fallbacks} CPU fallbacks` +
-    (o.check ? `, ${checked} checked against f64, largest relative difference ${checkMax.toExponential(2)}` : "") +
+    (o.check ? `, ${checked} checked against a reference refined in double-double (at most ${worst.steps} steps): largest error ` +
+      `GPU ${worst.gpu.toExponential(2)} (translation-free ${worst.gpuFree.toExponential(2)}), ` +
+      `f64 ${worst.f64.toExponential(2)} (translation-free ${worst.f64Free.toExponential(2)}); GPU against f64 ${worst.diff.toExponential(2)}` : "") +
     `; line search ${(tLine / 1000).toFixed(1)} s`);
   return {
     initialCost, finalCost: cost, iterations, successful, termination,
     seconds: { total: (performance.now() - t0) / 1000, schur: tAssemble / 1000, cholesky: tChol / 1000 },
-    gpuCentreSolve: !!solver, fallbacks, ...(o.check ? { checkMax } : {}),
+    gpuCentreSolve: !!solver, fallbacks, ...(o.check ? { check: worst } : {}),
   };
-}
-
-/**
- * In-place Cholesky of the lower triangle of the n x n matrix in a; `gauge` > 0 adds
- * gauge * w w^T / |w|^2 for each axis, w the centre translation in scaled variables (1 / sigma).
- */
-function cholesky(a: Float64Array, n: number, gauge: number, sigC: Float64Array): boolean {
-  if (gauge > 0) {
-    const nc = n / 3;
-    let norm = 0;
-    for (let i = 0; i < nc; i++) norm += 1 / (sigC[i] * sigC[i]);
-    for (let e = 0; e < 3; e++)
-      for (let i = 0; i < nc; i++) for (let j = 0; j <= i; j++) a[(3 * i + e) * n + 3 * j + e] += (gauge / norm) / (sigC[i] * sigC[j]);
-  }
-  for (let col = 0; col < n; col++) {
-    const cc = col * n;
-    let d = a[cc + col];
-    for (let h = 0; h < col; h++) d -= a[cc + h] * a[cc + h];
-    if (!(d > 0)) return false;
-    const l = Math.sqrt(d);
-    a[cc + col] = l;
-    for (let row = col + 1; row < n; row++) {
-      const rr = row * n;
-      let v = a[rr + col];
-      for (let h = 0; h < col; h++) v -= a[rr + h] * a[cc + h];
-      a[rr + col] = v / l;
-    }
-  }
-  return true;
-}
-
-function solveCholesky(l: Float64Array, n: number, b: Float64Array, x: Float64Array) {
-  for (let r = 0; r < n; r++) { let v = b[r]; for (let h = 0; h < r; h++) v -= l[r * n + h] * x[h]; x[r] = v / l[r * n + r]; }
-  for (let r = n - 1; r >= 0; r--) { let v = x[r]; for (let h = r + 1; h < n; h++) v -= l[h * n + r] * x[h]; x[r] = v / l[r * n + r]; }
 }

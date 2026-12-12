@@ -64,7 +64,15 @@ Kernels, blocked right-looking Cholesky with 32 by 32 blocks, in one compute pas
 - per block column: `potrf` factorises the diagonal block in workgroup memory (one workgroup); `trsm` solves each row below it against the block (one thread per row); `syrk` subtracts the block column's outer product from the trailing lower triangle in 16 by 16 tiles.
 - `solve`: forward and back substitution in one workgroup; `finish`: the solution in f32 and the centre step `-sigma_c y_c`, 4 values per centre.
 
-A pivot that is not positive sets a flag. Assembly, factorisation, substitution and the back-substitution of points and scales with the model cost and slope go in one submission per iteration, with one readback: the model partials, the flag and the centre step (for the minimum step test of the line search). When the flag is set, that iteration reads `S` back and factorises it on the CPU in f64; when that fails too, the trust region shrinks as in Ceres. The option `centreSolve: "check"` solves every system both ways and reports the largest relative difference of the solutions.
+A pivot that is not positive sets a flag; that iteration then reads `S` back and factorises it on the CPU in f64, and when that fails too, the trust region shrinks as in Ceres. The option `centreSolve: "check"` solves every system both ways and reports the largest relative difference of the solutions.
+
+## One submission per iteration
+
+Each Levenberg-Marquardt iteration is one GPU submission and one readback, in this order: the update of the step accepted in the previous iteration and the cost at the new state; the LM diagonal (after an accepted step) and the assembly; the centre factorisation and substitution; the back-substitution of points and scales with the model cost and slope; the cost and slope at the full step, which is the line search's first sample; the parameter and step norms at the full step. The readback holds the partial sums of each, copied between passes (they share one buffer), the pivot flag and the centre step. A full step that passes the Armijo test then needs nothing more from the GPU before the next iteration; a shorter step costs one round trip per extra sample and one for its norms. Two uniform slots let the update (step length `alpha`) and the cost at the new state (`evalAlpha = 0`) share the submission with the next assembly. The pipelines are compiled once per device, in parallel, when a map request enables the external solver, so the compilation overlaps COLMAP's geometric verification.
+
+## Recording the problem without building Ceres'
+
+When the external solver can take the problem (it is set, centres, points and scales are all optimised, and no posed image belongs to a rig), `AddPoint3DToProblem` records each observation (centre, point, scale, ray, loss weight) and adds nothing to Ceres' problem. If the solver declines, the recorded observations are added in the same order, with the same cost functions, losses and bounds, so Ceres solves exactly the problem it would have built (the smoke test checks that a declined problem gives bit-identical poses). Building and destroying Ceres' problem took 4 s of Garden's positioning stage and 13 s of Kitchen's.
 
 ## Integration with the wasm module
 

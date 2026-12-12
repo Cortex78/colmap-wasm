@@ -166,7 +166,7 @@ export interface SolveSummary {
   /** GPU solver only: whether the centre systems were factorised on the GPU, CPU fallbacks, largest checked difference. */
   gpuCentreSolve?: boolean;
   fallbacks?: number;
-  checkMax?: number;
+  check?: { gpu: number; gpuFree: number; f64: number; f64Free: number; diff: number; steps: number };
 }
 
 /**

@@ -26,7 +26,7 @@ struct Params {
   invRadius: vec2<f32>, minDiag: f32, maxDiag: f32,
 };
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> meta: array<u32>;
+@group(0) @binding(1) var<storage, read> mt: array<u32>;
 @group(0) @binding(2) var<storage, read_write> fdata: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> pts: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read_write> J: array<vec2<f32>>;
@@ -62,7 +62,7 @@ var<private> NPAR: u32;
 
 fn observe(k: u32, cand: bool, jac: bool) -> bool {
   let o = P.mObs + 4u * k;
-  let fi = meta[o]; let ci = meta[o + 1u]; let pi = meta[o + 2u];
+  let fi = mt[o]; let ci = mt[o + 1u]; let pi = mt[o + 2u];
   let fb = select(P.fMt, P.fMtC, cand) + 12u * fi;
   let pb = select(P.curPts, P.candPts, cand) + 3u * pi;
   let X0 = pts[pb]; let X1 = pts[pb + 1u]; let X2 = pts[pb + 2u];
@@ -72,8 +72,8 @@ fn observe(k: u32, cand: bool, jac: bool) -> bool {
   for (var e = 0u; e < 3u; e++) { y[e] = dfAdd(dfAdd(dfMul(M[3u * e], X0), dfMul(M[3u * e + 1u], X1)), dfMul(M[3u * e + 2u], X2)); }
   let pc0 = dfAdd(y[0], fdata[fb + 9u]); let pc1 = dfAdd(y[1], fdata[fb + 10u]); let pc2 = dfAdd(y[2], fdata[fb + 11u]);
   let cb = P.mCam + 4u * ci;
-  let model = meta[cb]; let po = select(P.fCam, P.fCamC, cand) + meta[cb + 1u];
-  NPAR = meta[cb + 2u];
+  let model = mt[cb]; let po = select(P.fCam, P.fCamC, cand) + mt[cb + 1u];
+  NPAR = mt[cb + 2u];
   if (!(pc2.x >= 2.220446049250313e-16)) {
     R[0] = ZERO; R[1] = ZERO; RHO0 = ZERO;
     if (jac) {
@@ -169,12 +169,12 @@ fn obsKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
     let raw = (P.flags & 1u) != 0u;
     let base = k * P.strideJ;
     let o = P.mObs + 4u * k;
-    let fi = meta[o]; let ci = meta[o + 1u]; let pi = meta[o + 2u];
-    let fr = P.mFrame + 4u * fi; let boff = meta[fr]; let w = meta[fr + 1u];
+    let fi = mt[o]; let ci = mt[o + 1u]; let pi = mt[o + 2u];
+    let fr = P.mFrame + 4u * fi; let boff = mt[fr]; let w = mt[fr + 1u];
     for (var c = 0u; c < P.wb; c++) {
       var v0 = ZERO; var v1 = ZERO;
       if (c < w) {
-        let code = meta[P.mFrameCols + 8u * fi + c];
+        let code = mt[P.mFrameCols + 8u * fi + c];
         if (code < 6u) { v0 = JF[code]; v1 = JF[6u + code]; } else { v0 = JC[code - 8u]; v1 = JC[NPAR + code - 8u]; }
         if (!raw) { let sc = fdata[P.fScaleC + boff + c]; v0 = dfMul(v0, sc); v1 = dfMul(v1, sc); }
       }
@@ -184,7 +184,7 @@ fn obsKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
     for (var s = 0u; s < P.nsh; s++) {
       var v0 = ZERO; var v1 = ZERO;
       for (var i = 0u; i < NPAR; i++) {
-        if (meta[P.mCamCols + 8u * ci + i] == s) {
+        if (mt[P.mCamCols + 8u * ci + i] == s) {
           v0 = JC[i]; v1 = JC[NPAR + i];
           if (!raw) { let sc = fdata[P.fScaleC + P.shOff + s]; v0 = dfMul(v0, sc); v1 = dfMul(v1, sc); }
         }
@@ -210,12 +210,12 @@ fn obsKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
 fn pointKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   let j = gid.x + gid.y * nw.x * 64u;
   if (j >= P.np) { return; }
-  let t0 = meta[P.mPtCsr + j]; let t1 = meta[P.mPtCsr + j + 1u];
+  let t0 = mt[P.mPtCsr + j]; let t1 = mt[P.mPtCsr + j + 1u];
   if (t0 == t1) { return; }
   var H: array<vec2<f32>, 6>; var b: array<vec2<f32>, 3>; var C: array<vec2<f32>, 12>; var cn: array<vec2<f32>, 3>;
   let off = 2u * P.wb + 2u * P.nsh;
   for (var t = t0; t < t1; t++) {
-    let k = meta[P.mPtObs + t]; let base = k * P.strideJ; let pb = base + off;
+    let k = mt[P.mPtObs + t]; let base = k * P.strideJ; let pb = base + off;
     var p: array<vec2<f32>, 6>;
     for (var e = 0u; e < 6u; e++) { p[e] = J[pb + e]; }
     let r0 = J[pb + 6u]; let r1 = J[pb + 7u];
@@ -277,7 +277,7 @@ fn pointKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
     V[3u * s + 2u] = dfAdd(dfAdd(dfMul(i02, c0), dfMul(i12, c1)), dfMul(i22, c2));
   }
   for (var t = t0; t < t1; t++) {
-    let k = meta[P.mPtObs + t]; let pb = k * P.strideJ + off;
+    let k = mt[P.mPtObs + t]; let pb = k * P.strideJ + off;
     var p: array<vec2<f32>, 6>;
     for (var e = 0u; e < 6u; e++) { p[e] = J[pb + e]; }
     J[pb + 8u] = dfAdd(dfAdd(dfMul(p[0], u0), dfMul(p[1], u1)), dfMul(p[2], u2));
@@ -298,7 +298,7 @@ fn frameKernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
                @builtin(num_workgroups) nw: vec3<u32>) {
   let f = wg.x + wg.y * nw.x;
   if (f >= P.nf) { return; }
-  let fr = P.mFrame + 4u * f; let boff = meta[fr]; let w = meta[fr + 1u]; let t0 = meta[fr + 2u]; let t1 = meta[fr + 3u];
+  let fr = P.mFrame + 4u * f; let boff = mt[fr]; let w = mt[fr + 1u]; let t0 = mt[fr + 2u]; let t1 = mt[fr + 3u];
   let ns = P.nsh; let wb = P.wb; let n = P.n;
   let raw = (P.flags & 1u) != 0u;
   // Entries: [0, w*w) S block; w b; w gradient; w*ns S block x shared; then shared partials:
@@ -310,7 +310,7 @@ fn frameKernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let zoff = 2u * wb + 2u * ns + 8u;
   var acc = ZERO;
   for (var t = t0; t < t1; t++) {
-    let k = meta[P.mFrObs + t]; let base = k * P.strideJ; let pv = (meta[P.mObs + 4u * k + 3u] & 1u) != 0u;
+    let k = mt[P.mFrObs + t]; let base = k * P.strideJ; let pv = (mt[P.mObs + 4u * k + 3u] & 1u) != 0u;
     let sb = base + 2u * wb; let pb = sb + 2u * ns;
     if (e < eS) {
       let r = e / w; let c = e % w;
@@ -403,17 +403,17 @@ fn pairKernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
   let q = wg.x + wg.y * nw.x;
   if (q >= P.npairs) { return; }
   let pr = P.mPairs + 4u * q;
-  let fa = meta[pr]; let fb2 = meta[pr + 1u]; let e0 = meta[pr + 2u]; let e1 = meta[pr + 3u];
-  let wa = meta[P.mFrame + 4u * fa + 1u]; let wb2 = meta[P.mFrame + 4u * fb2 + 1u];
-  let oa = meta[P.mFrame + 4u * fa]; let ob = meta[P.mFrame + 4u * fb2];
+  let fa = mt[pr]; let fb2 = mt[pr + 1u]; let e0 = mt[pr + 2u]; let e1 = mt[pr + 3u];
+  let wa = mt[P.mFrame + 4u * fa + 1u]; let wb2 = mt[P.mFrame + 4u * fb2 + 1u];
+  let oa = mt[P.mFrame + 4u * fa]; let ob = mt[P.mFrame + 4u * fb2];
   let r = li / 8u; let c = li % 8u;
   let wb = P.wb; let off = 2u * P.wb + 2u * P.nsh;
   var acc = ZERO;
   for (var t = e0; t < e1; t += 32u) {
     let m = min(32u, e1 - t);
     if (li < m) {
-      let a = meta[P.mPairEnt + 2u * (t + li)]; let b = meta[P.mPairEnt + 2u * (t + li) + 1u];
-      let pt = meta[P.mObs + 4u * a + 2u];
+      let a = mt[P.mPairEnt + 2u * (t + li)]; let b = mt[P.mPairEnt + 2u * (t + li) + 1u];
+      let pt = mt[P.mObs + 4u * a + 2u];
       let ba = a * P.strideJ; let bb = b * P.strideJ;
       var pa: array<vec2<f32>, 6>; var pbv: array<vec2<f32>, 6>; var I: array<vec2<f32>, 6>;
       for (var e = 0u; e < 6u; e++) { pa[e] = J[ba + off + e]; pbv[e] = J[bb + off + e]; I[e] = pout[pt * P.strideP + e]; }
@@ -460,16 +460,16 @@ fn backPoint(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
   let j = gid.x + gid.y * nw.x * 64u;
   var xx = ZERO; var dd = ZERO;
   if (j < P.np) {
-    let t0 = meta[P.mPtCsr + j]; let t1 = meta[P.mPtCsr + j + 1u];
+    let t0 = mt[P.mPtCsr + j]; let t1 = mt[P.mPtCsr + j + 1u];
     if (t0 != t1) {
       let po = j * P.strideP;
       var v: array<vec2<f32>, 3>;
       for (var h = 0u; h < 3u; h++) { v[h] = pout[po + 6u + h]; }
       let off = 2u * P.wb + 2u * P.nsh;
       for (var t = t0; t < t1; t++) {
-        let k = meta[P.mPtObs + t]; let base = k * P.strideJ;
-        let fi = meta[P.mObs + 4u * k];
-        let fr = P.mFrame + 4u * fi; let boff = meta[fr]; let w = meta[fr + 1u];
+        let k = mt[P.mPtObs + t]; let base = k * P.strideJ;
+        let fi = mt[P.mObs + 4u * k];
+        let fr = P.mFrame + 4u * fi; let boff = mt[fr]; let w = mt[fr + 1u];
         var m0 = ZERO; var m1 = ZERO;
         for (var c = 0u; c < w; c++) { let y = vecs[P.vY + boff + c]; m0 = dfFma(m0, J[base + c], y); m1 = dfFma(m1, J[base + P.wb + c], y); }
         for (var s = 0u; s < P.nsh; s++) {
@@ -502,7 +502,7 @@ fn gmaxKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invo
               @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
   let j = gid.x + gid.y * nw.x * 256u;
   var m = 0.0;
-  if (j < P.np && meta[P.mPtCsr + j] != meta[P.mPtCsr + j + 1u]) { m = pout[j * P.strideP + 27u].x; }
+  if (j < P.np && mt[P.mPtCsr + j] != mt[P.mPtCsr + j + 1u]) { m = pout[j * P.strideP + 27u].x; }
   red[li] = vec2<f32>(m, 0.0);
   workgroupBarrier();
   for (var s = 128u; s > 0u; s /= 2u) {
@@ -522,8 +522,8 @@ fn modelKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_inv
   if (k < P.no) {
     let base = k * P.strideJ;
     let o = P.mObs + 4u * k;
-    let fi = meta[o]; let pi = meta[o + 2u]; let pv = (meta[o + 3u] & 1u) != 0u;
-    let fr = P.mFrame + 4u * fi; let boff = meta[fr]; let w = meta[fr + 1u];
+    let fi = mt[o]; let pi = mt[o + 2u]; let pv = (mt[o + 3u] & 1u) != 0u;
+    let fr = P.mFrame + 4u * fi; let boff = mt[fr]; let w = mt[fr + 1u];
     var m0 = ZERO; var m1 = ZERO;
     for (var c = 0u; c < w; c++) { let y = vecs[P.vY + boff + c]; m0 = dfFma(m0, J[base + c], y); m1 = dfFma(m1, J[base + P.wb + c], y); }
     for (var s = 0u; s < P.nsh; s++) {

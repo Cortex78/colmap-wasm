@@ -1,0 +1,10 @@
+Built from 00621c7c30d5568dfe2de772166bdba8c49f75c8 by https://github.com/Cortex78/colmap-wasm/actions/runs/48957949555
+total 14084
+drwxr-xr-x 2 runner runner    4096 Dec 12 09:48 .
+drwx------ 4 runner runner    4096 Dec 12 09:48 ..
+-rw-r--r-- 1 runner runner    1161 Dec 12 09:48 colmap.d.mts
+-rw-r--r-- 1 runner runner   41982 Dec 12 09:48 colmap.mjs
+-rwxr-xr-x 1 runner runner 7018835 Dec 12 09:48 colmap.wasm
+-rw-r--r-- 1 runner runner    1161 Dec 12 09:48 colmap64.d.mts
+-rw-r--r-- 1 runner runner   59371 Dec 12 09:48 colmap64.mjs
+-rwxr-xr-x 1 runner runner 7276287 Dec 12 09:48 colmap64.wasm

@@ -163,3 +163,18 @@ Both solvers take the steps of Ceres 2.2's Levenberg-Marquardt with `SPARSE_SCHU
 | Tanks and Temples Truck, 63 photos (published demo) | 55,487 | 1.5 s | 8.6 s | |
 
 The poses and points are those of every earlier run of each scene (Garden 185 poses, rotation error median 0.045°, 147,563 points; Kitchen 279 of 279, rotation median 0.114°, max 0.20°, position median 0.157 %, max 0.40 %, 288,378 points).
+
+## Bundle adjustment on WebGPU, and pairs in worker pools (JSPI builds)
+
+`bundleAdjustment: "gpu"` hands every bundle adjustment of the global mapper (the fixed-rotation and joint stages, retriangulation's point refinements, the final adjustment) to the worker: patch `colmap-external-bundle-adjuster.patch` records the problem `DefaultBundleAdjuster` would build (observations, constant blocks, manifolds, the two-camera gauge) and takes the solution back, and `src/bundle-adjustment-gpu.ts` solves it in double-float on WebGPU with Ceres 2.2's Levenberg-Marquardt steps: residuals and Jacobians per observation, points eliminated, the reduced camera system (a block per frame, shared cameras last) assembled and factorised on the GPU, frames and cameras kept in f64 on the CPU (`docs/gpu-bundle-adjustment.md`). `solveBundleCpu` is the double-precision reference; the smoke test solves each of the mapper's problems with it beside Ceres and matches Ceres' reported costs and iterations. Problems the GPU solver does not take (pose priors, rigs, other losses) go to Ceres unchanged.
+
+`pairWorkers` (default `"auto"`: the cores less two, at most 12) runs the two-view estimations of geometric verification and of view-graph calibration's relative poses in a pool of workers, each with its own wasm32 instance (`cw_two_view`); each pair is seeded on its own, so the geometries are those of the mapping worker, and no SharedArrayBuffer is needed.
+
+| Scene, Chrome, `-jspi` builds | Verification | View-graph calibration | Iterative bundle adjustment | Retriangulation | Mapper, all stages |
+|---|---|---|---|---|---|
+| Mip-NeRF 360 Garden, 185 photos, 1.06 M observations | 2.2 s (54 to 62 s before) | 2.9 s (85 to 100 s) | 8.1 s (98 s) | 38.9 s | 99.7 s |
+| Mip-NeRF 360 Kitchen, 279 photos, 2.5 M observations | 13.6 s (356 to 435 s) | 2.7 s (100 s) | 17.9 s (333 to 383 s) | 131.5 s (465 to 530 s) | 216.7 s |
+
+Poses and points are those of the Ceres runs: Garden 185 poses, rotation median 0.045° and max 0.08°, 147,563 points; Kitchen 279 poses, rotation 0.114° and 0.20°, position 0.158 % and 0.40 % of the camera spread, 288,379 points (one more than with Ceres). What remains of retriangulation is triangulation and track merging in wasm.
+
+`cameraModel: "simple_radial_per_image"` gives each image its own SIMPLE_RADIAL camera, as `colmap feature_extractor` does without EXIF, and returns each image's camera (`images[i].camera`); `undistortCamera`, `undistortPoint` and `undistortImage` (`src/undistort.ts`) reproduce `colmap image_undistorter` for it (PINHOLE cameras without blank pixels, bilinear warp), and `toColmapBinary` writes per-image SIMPLE_RADIAL or PINHOLE cameras.

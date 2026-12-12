@@ -14,3 +14,4 @@ export type { CentreSolver } from "./centre-solve-gpu.ts";
 export { readBundleProblem, writeBundleSolution, bundleCost, bundleLayout, solveBundleCpu } from "./bundle-adjustment.ts";
 export type { BundleProblem, BundleSummary } from "./bundle-adjustment.ts";
 export { solveBundleGpu, prepareBundleGpu, bundleGpuStructure } from "./bundle-adjustment-gpu.ts";
+export { undistortCamera, undistortImage, undistortPoint, camFromImg, imgFromCam } from "./undistort.ts";

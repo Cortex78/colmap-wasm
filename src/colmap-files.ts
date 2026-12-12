@@ -85,7 +85,11 @@ export function quaternion(R: ArrayLike<number>): [number, number, number, numbe
  * The reconstruction as COLMAP binary files (`features`: those it was built from): one camera,
  * or with a camera per image, camera i + 1 for image i (registered images only).
  */
-export function toColmapBinary(rec: Reconstruction, features: Features[]): Record<"cameras.bin" | "images.bin" | "points3D.bin", Uint8Array> {
+export function toColmapBinary(
+  rec: Reconstruction, features: Features[],
+  /** Maps each keypoint (image index, x, y) to the point written, e.g. into undistorted images. */
+  keypoint?: (image: number, x: number, y: number) => [number, number],
+): Record<"cameras.bin" | "images.bin" | "points3D.bin", Uint8Array> {
   const cams = new Writer();
   const perImage = rec.images.some((im) => im.registered && im.camera);
   const list: [number, Camera][] = perImage
@@ -94,10 +98,11 @@ export function toColmapBinary(rec: Reconstruction, features: Features[]): Recor
   cams.u64(list.length);
   for (const [id, c] of list) {
     cams.u32(id);
-    cams.i32(c.model === "SIMPLE_RADIAL" ? 2 : 0);
+    cams.i32(c.model === "SIMPLE_RADIAL" ? 2 : c.model === "PINHOLE" ? 1 : 0);
     cams.u64(c.width);
     cams.u64(c.height);
     cams.f64(c.focal);
+    if (c.model === "PINHOLE") cams.f64(c.focalY ?? c.focal);
     cams.f64(c.cx);
     cams.f64(c.cy);
     if (c.model === "SIMPLE_RADIAL") cams.f64(c.k ?? 0);
@@ -121,8 +126,9 @@ export function toColmapBinary(rec: Reconstruction, features: Features[]): Recor
     const f = features[i];
     images.u64(f.count);
     for (let k = 0; k < f.count; k++) {
-      images.f64(f.keypoints[6 * k]);
-      images.f64(f.keypoints[6 * k + 1]);
+      const [x, y] = keypoint ? keypoint(i, f.keypoints[6 * k], f.keypoints[6 * k + 1]) : [f.keypoints[6 * k], f.keypoints[6 * k + 1]];
+      images.f64(x);
+      images.f64(y);
       images.i64(pointOf[i][k]);
     }
   });

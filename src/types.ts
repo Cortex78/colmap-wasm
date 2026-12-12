@@ -23,15 +23,19 @@ export interface PairMatches {
   ib: Uint32Array;
 }
 
-/** A camera: SIMPLE_PINHOLE (k = 0) or SIMPLE_RADIAL (x = f u (1 + k (u^2 + v^2)) + cx, as COLMAP). */
+/**
+ * A camera: SIMPLE_PINHOLE (k = 0), SIMPLE_RADIAL (x = f u (1 + k (u^2 + v^2)) + cx, as COLMAP), or
+ * PINHOLE (focal along x, `focalY` along y; what undistortion produces).
+ */
 export interface Camera {
-  model: "SIMPLE_PINHOLE" | "SIMPLE_RADIAL";
+  model: "SIMPLE_PINHOLE" | "SIMPLE_RADIAL" | "PINHOLE";
   width: number;
   height: number;
   focal: number;
   cx: number;
   cy: number;
   k?: number;
+  focalY?: number;
 }
 
 export interface ImagePose {

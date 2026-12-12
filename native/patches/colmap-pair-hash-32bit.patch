@@ -1,0 +1,29 @@
+diff --git a/src/colmap/util/types.h b/src/colmap/util/types.h
+index 276b2e9..9d8b77d 100644
+--- a/src/colmap/util/types.h
++++ b/src/colmap/util/types.h
+@@ -384,6 +384,24 @@ struct PairHash {
+               << (8 * sizeof(T2))) |
+              static_cast<std::size_t>(
+                  static_cast<std::make_unsigned_t<T2>>(p.second));
++    } else if constexpr (std::is_integral_v<T1> && std::is_integral_v<T2> &&
++                         !std::is_same_v<T1, bool> && !std::is_same_v<T2, bool> &&
++                         sizeof(T1) + sizeof(T2) <= sizeof(uint64_t)) {
++      // A size_t narrower than the pair (32-bit targets such as wasm32):
++      // pack into 64 bits and mix (splitmix64's finalizer). HashCombine of two
++      // small integers maps (image_id, point2D_idx) keys onto few values and
++      // turns the observation union-find of track establishment quadratic.
++      uint64_t v = (static_cast<uint64_t>(
++                        static_cast<std::make_unsigned_t<T1>>(p.first))
++                    << (8 * sizeof(T2))) |
++                   static_cast<uint64_t>(
++                       static_cast<std::make_unsigned_t<T2>>(p.second));
++      v ^= v >> 30;
++      v *= 0xbf58476d1ce4e5b9ULL;
++      v ^= v >> 27;
++      v *= 0x94d049bb133111ebULL;
++      v ^= v >> 31;
++      return static_cast<std::size_t>(v ^ (v >> 32));
+     } else {
+       return HashCombine(std::hash<T1>{}(p.first), std::hash<T2>{}(p.second));
+     }

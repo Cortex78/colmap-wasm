@@ -53,18 +53,31 @@ These are Ceres' steps; only the order of the sums differs. On the GPU, `S` is a
 
 ## The centre solve on the GPU (`src/centre-solve-gpu.ts`)
 
-Precision. The centre system is factorised and solved in double-float arithmetic: a value is a pair of f32, `hi + lo` with `|lo| <= ulp(hi) / 2`, which carries about 48 significand bits against 53 for f64. Single precision with iterative refinement was the first design and was set aside: refinement converges only while `cond(S) * u < 1`, with `u = 6e-8` in f32, and the centre system is near singular in translation (the damping and the penalty below are all that hold it), so its condition number reaches 1e7 and more as the trust region grows. In double-float the whole factorisation is backward stable at the level of f64 and nothing needs refining; the cost is about twenty f32 operations per multiply-add, small at these sizes (`n^3 / 3`, 2e8 multiply-adds for Kitchen).
+Precision. The centre system is factorised and solved in double-float arithmetic: a value is a pair of f32, `hi + lo` with `|lo| <= ulp(hi) / 2`, which carries about 48 significand bits against 53 for f64. Single precision with iterative refinement was the first design and was set aside: refinement converges only while `cond(S) * u < 1`, with `u = 6e-8` in f32, and the centre system is near singular in translation (the damping and the penalty below are all that hold it), so its condition number reaches 1e7 and more as the trust region grows. A double-float factorisation costs about twenty f32 operations per multiply-add, small at these sizes (`n^3 / 3`, 2e8 multiply-adds for Kitchen), and is backward stable, but its forward error, about `cond * 2^-48`, is some ten to thirty times that of an f64 factorisation. One step of iterative refinement removes it: the residual `g - A y` is formed in quad-float (four f32, about 96 bits) from the exact entries of `A` (`S` is f32, the penalty entries are products of two f32), the correction is solved with the double-float factor, and `y` is updated. The error then falls to the storage precision of `y` (a few `1e-15`) while `cond * 2^-48 < 1`, which is below the error of the f64 path for every condition number above about 100.
+
+Measured against a reference that refines the f64 solution with double-double residuals (`src/centre-reference.ts`, 106 bits) on the same matrix, largest relative error (max norm):
+
+| Systems | f64 Cholesky | GPU, no refinement | GPU, one refinement step |
+|---|---|---|---|
+| random SPD, n = 555 and 837, cond 1e2 to 3e7 | 1.1e-14 to 5.2e-9 | 9.3e-14 to 7.3e-8 | 7.7e-16 to 7.8e-15 |
+| synthetic positioning, 60 centres, 79 systems | 1.7e-10 | 9.6e-9 | 2.7e-15 |
+| Garden, 86 systems of 555 | 1.1e-10 | | 2.3e-15 |
+| Kitchen, 55 systems of 837 | 9.2e-10 | | 2.1e-15 |
+
+With the three translation directions removed the figures are the same to two digits, so the differences are not a gauge artefact. A second refinement step brings the worst random case to 1.1e-15 and is not used.
 
 Error-free transformations. Two-sum (Knuth, six operations) and two-product, either through `fma` (exact when the compiler emits a fused multiply-add) or through Dekker's splitting by `4097` (exact when the compiler does not contract `a * b + c`). Both hold only if the shader compiler neither reassociates nor contracts float expressions, which WGSL does not promise and which a backend (DXC on D3D12, Metal, SPIR-V drivers) could break. `checkFloatPairs` therefore tests both product forms and two-sum on 4096 random pairs spread over forty binades on the device in use, and `createCentreSolver` takes the first exact product form, or refuses the device, in which case the solver factorises on the CPU as before.
 
 Kernels, blocked right-looking Cholesky with 32 by 32 blocks, in one compute pass:
 
 - `prepare`: the trace of `S` and the translation penalty `mu = 1e-6 * trace / n`.
-- `load`: the lower triangle of the symmetric part, formed exactly (`two-sum` of `S[r][c]` and `S[c][r]`, then halved), plus `mu w_r w_c / |w|^2` on entries of the same axis, `w = 1 / sigma_c`.
+- `load`: the lower triangle of the symmetric part, formed exactly (`two-sum` of `S[r][c]` and `S[c][r]`, then halved), plus the penalty on entries of the same axis, `a * b` with `a = f32(mu * f32(1 / |w|^2))` and `b = f32(w_r * w_c)`, `w = f32(1 / sigma_c)`: two correctly rounded f32 products whose product is exact in double-float, so the CPU path (`centreMatrixF64`) and the reference form the same matrix bit for bit.
 - per block column: `potrf` factorises the diagonal block in workgroup memory (one workgroup); `trsm` solves each row below it against the block (one thread per row); `syrk` subtracts the block column's outer product from the trailing lower triangle in 16 by 16 tiles.
-- `solve`: forward and back substitution in one workgroup; `finish`: the solution in f32 and the centre step `-sigma_c y_c`, 4 values per centre.
+- `solve`: forward and back substitution in one workgroup.
+- refinement (a second module and layout): `residual`, one workgroup per row, the quad-float sum of the row's exact terms reduced across the workgroup; `correct`, the substitution for the correction and `y += d`.
+- `finish`: the solution in f32 and the centre step `-sigma_c y_c`, 4 values per centre.
 
-A pivot that is not positive sets a flag; that iteration then reads `S` back and factorises it on the CPU in f64, and when that fails too, the trust region shrinks as in Ceres. The option `centreSolve: "check"` solves every system both ways and reports the largest relative difference of the solutions.
+A pivot that is not positive sets a flag; that iteration then reads `S` back and factorises it on the CPU in f64, and when that fails too, the trust region shrinks as in Ceres. The option `centreSolve: "check"` also solves every system on the CPU and measures both solutions against the double-double reference, with and without the translation directions.
 
 ## One submission per iteration
 
@@ -85,3 +98,11 @@ The positioner's problem lives inside COLMAP's mapper, which runs synchronously 
 - G3, WebGPU kernels. Pass: each kernel equals G2 to single-precision accuracy on random problems.
 - G4, centre solve timed per iteration.
 - G5, Garden and Kitchen in Chrome. Pass: the same registered cameras, rotation and position errors against the published models within 0.01 degree and 0.01 % of the Ceres results, and positioning at least 5 times faster than iterative Schur on 16 threads: Garden at most 32 s (163 s now), Kitchen at most 88 s (442 s now).
+
+Gates of the centre solve on the GPU (December 2026):
+
+- G0, design: the sections above (double-float factorisation, error-free transformations checked on the device, one submission per iteration).
+- G1, kernels on random SPD matrices in Chrome: the factorisation's backward error stays at 2e-17 to 6e-17 (f64: 2e-18 to 4e-18) for condition numbers 1e2 to 3e7; with one refinement step the forward error is at most 7.8e-15, below the f64 Cholesky's for every condition number above 100 (table above). A matrix that is not positive definite in f64 sets the pivot flag.
+- G2, real systems: on every system of a Garden run (86) and a Kitchen run (55), the GPU solution differs from the f64 one by at most 1.1e-10 and 9.2e-10 (pass at 1e-9), and that difference is the f64 solution's own error: against the double-double reference the GPU's is at most 2.3e-15. No CPU fallback.
+- G3, integration: positioning stage Garden 5.8 s (target 15 s, 30.1 s before), Kitchen KITCHEN_GP (target 20 s, 56.7 s before), the truck sample in the published demo 1.5 s (target 3 s, 8.6 s before); the same poses and points as every earlier run.
+- G4: published in the demo, measured there on the truck sample, and written up here, in the README and in the port's notes.

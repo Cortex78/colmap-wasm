@@ -159,7 +159,11 @@ for (const [label, file] of builds) {
     const p = readProblem(m, desc);
     external = { initial: positioningCost(p), centres: p.centers.length / 3, points: p.points.length / 3, obs: p.scales.length };
     if (mode !== "cpu") return false;
-    Object.assign(external, solvePositioningCpu(p));
+    const trace = [];
+    Object.assign(external, solvePositioningCpu(p, (l) => {
+      const m = l.match(/positioning (\d+): cost ([-+0-9.e]+), quality ([-+0-9.e]+), radius ([-+0-9.e]+), step ([-+0-9.e]+)/);
+      if (m) trace.push({ cost: +m[2], quality: +m[3], radius: +m[4], step: +m[5] });
+    }), { trace });
     writeSolution(m, desc, p);
     return true;
   };
@@ -210,11 +214,24 @@ for (const [label, file] of builds) {
       const probed = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
       ok(external !== null, `${what}: problem offered to the external solver (${external?.centres} centres, ${external?.points} points, ${external?.obs} observations)`);
       ok(probed.poses.every((v, i) => v === base.poses[i]), `${what}: declined, the same poses as Ceres alone`);
+      // Ceres' report prints 7 significant digits.
       const rel = Math.abs(external.initial / cr.initial - 1);
-      ok(rel < 1e-12, `${what}: initial cost ${external.initial} in JavaScript, ${cr.initial} in Ceres (relative difference ${rel.toExponential(2)})`);
+      ok(rel < 1e-6, `${what}: initial cost ${external.initial} in JavaScript, ${cr.initial} in Ceres (relative difference ${rel.toExponential(2)}, at the report's precision)`);
       log = []; external = null; mode = "cpu";
       t = performance.now();
       const solved = await map(m, sc, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+      const refTrace = external.trace ?? [];
+      // Ceres' iterations (verbose), beside the reference's, until they part.
+      log = []; mode = "probe";
+      await map(m, sc, [0, 0, 0, 0, 0, 1, 0, 0, 0]);
+      const at = log.findIndex((l) => /Solving the global positioner problem$/.test(l.trim()));
+      const ceresTrace = log.slice(at).filter((l) => /^\s*\d+\s+[-+0-9.e]+\s+[-+0-9.e]+/.test(l)).map((l) => l.trim().split(/\s+/));
+      const rows = [];
+      for (let it = 0; it < Math.min(40, ceresTrace.length); it++) {
+        const c = ceresTrace[it], r = it > 0 ? refTrace[it - 1] : null;
+        rows.push(`${c[0]}: Ceres cost ${c[1]} ratio ${c[5]} radius ${c[6]} ls ${c[7]} | reference ${r ? `${r.cost.toExponential(6)} ratio ${r.quality.toExponential(2)} radius ${r.radius.toExponential(2)} step ${r.step}` : "-"}`);
+      }
+      console.log(`${what}: iterations, Ceres | reference\n  ${rows.join("\n  ")}`);
       const tCpu = (performance.now() - t) / 1000;
       mode = "probe";
       ok(solved.registered === base.registered && solved.rot < 2 * base.rot + 0.01 && solved.scale < 2 * base.scale + 1e-4,

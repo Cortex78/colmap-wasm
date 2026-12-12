@@ -85,7 +85,11 @@ export interface SolveSummary {
  * updates of Ceres 2.2; each step solved exactly by eliminating the scales, then the points,
  * then a dense Cholesky factorisation of the centre system. Writes the solution into `p`.
  */
-export function solvePositioningCpu(p: PositioningProblem, log?: (s: string) => void): SolveSummary {
+export function solvePositioningCpu(
+  p: PositioningProblem,
+  log?: (s: string) => void,
+  debug?: (S: Float64Array, gc: Float64Array) => void,
+): SolveSummary {
   const t0 = performance.now();
   const nc = p.centers.length / 3, np = p.points.length / 3, no = p.scales.length;
   const a = p.lossScale, b = a * a, lb = p.scaleLowerBound;
@@ -245,6 +249,7 @@ export function solvePositioningCpu(p: PositioningProblem, log?: (s: string) => 
     }
     const tc = performance.now();
     tSchur += tc - ts;
+    if (iterations === 1 && debug) debug(S.slice(), gcv.slice());
     // Dense Cholesky of S (lower, in place), then S y_c = g_c.
     let ok = true;
     for (let col = 0; col < n && ok; col++) {
@@ -361,20 +366,4 @@ export function solvePositioningCpu(p: PositioningProblem, log?: (s: string) => 
     initialCost, finalCost: cost, iterations, successful, termination,
     seconds: { total: (performance.now() - t0) / 1000, schur: tSchur / 1000, cholesky: tChol / 1000 },
   };
-}
-
-/**
- * The external solver of the JSPI workers: reads the problem from the module, solves it and
- * writes the solution back. Declines (false) if the solve fails, so that Ceres takes over.
- */
-export async function solveInWorker(m: Heap, descriptor: number, log: (line: string) => void): Promise<boolean> {
-  const p = readProblem(m, descriptor);
-  log(`external positioning: ${p.centers.length / 3} centres, ${p.points.length / 3} points, ${p.scales.length} observations`);
-  const r = solvePositioningCpu(p);
-  log(`external positioning (CPU reference): cost ${r.initialCost.toExponential(6)} -> ${r.finalCost.toExponential(6)}, ` +
-    `${r.iterations} iterations (${r.successful} successful), ${r.termination}, ${r.seconds.total.toFixed(1)} s ` +
-    `(Schur ${r.seconds.schur.toFixed(1)} s, Cholesky ${r.seconds.cholesky.toFixed(1)} s)`);
-  if (!Number.isFinite(r.finalCost)) return false;
-  writeSolution(m, descriptor, p);
-  return true;
 }

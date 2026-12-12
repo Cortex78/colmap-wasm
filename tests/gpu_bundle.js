@@ -12,8 +12,8 @@ const unit = a => a.map(v => v / Math.hypot(...a));
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 function lookAt(C) {
   const z = unit(C.map(v => -v)), x = unit(cross(z, [0, 0, 1])), y = cross(z, x), R = [x, y, z];
-  const w = Math.sqrt(1 + R[0][0] + R[1][1] + R[2][2]) / 2;
-  return { q: [(R[2][1] - R[1][2]) / (4 * w), (R[0][2] - R[2][0]) / (4 * w), (R[1][0] - R[0][1]) / (4 * w), w], R };
+  const [w, qx, qy, qz] = lib.quaternion(R.flat());
+  return { q: [qx, qy, qz, w], R };
 }
 
 /**

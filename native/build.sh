@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Build the dependencies and the COLMAP subset for wasm32, or wasm64 with WASM64=1 (single-threaded),
-# after fetch.sh.
+# Build the dependencies and the COLMAP subset for wasm32, or wasm64 with WASM64=1, with SIMD=1
+# and THREADS=1 as further variants, after fetch.sh.
 # Output: $COLMAP_WASM_DIR/build/colmap/: colmap.{mjs,wasm} (browser, src/worker.ts) and the
 # Node tools colmap_sift / colmap_gm (NODERAWFS, for comparisons with native COLMAP).
 set -e
 R=${COLMAP_WASM_DIR:?set COLMAP_WASM_DIR}; H=$(cd "$(dirname "$0")" && pwd); S=$R/src; P=$R/prefix; B=$R/build
 # WASM64=1: wasm64 (Memory64) build of everything, in its own prefix and build tree.
-W64=OFF; MEM=""
-if [ "${WASM64:-0}" = 1 ]; then P=$R/prefix64; B=$R/build64; W64=ON; MEM="-sMEMORY64=1"; fi
+# SIMD=1: 128-bit SIMD (-msimd128; Eigen takes its SSE paths through emscripten's
+# SSE4.2 headers). THREADS=1: pthreads (shared memory; needs a cross-origin isolated page).
+W64=OFF; MEM=""; TAG=""; THR=OFF
+if [ "${WASM64:-0}" = 1 ]; then W64=ON; MEM="-sMEMORY64=1"; TAG=64; fi
+if [ "${SIMD:-0}" = 1 ]; then MEM="$MEM -msimd128 -msse4.2"; TAG="$TAG-simd"; fi
+if [ "${THREADS:-0}" = 1 ]; then MEM="$MEM -pthread"; TAG="$TAG-mt"; THR=ON; fi
+[ -n "$TAG" ] && { P=$R/prefix$TAG; B=$R/build$TAG; }
 BOOST_INC=${BOOST_INC:-/opt/homebrew/include}
 export EMSDK_PYTHON=${PYTHON:-python3} EMSDK_QUIET=1; source $R/emsdk/emsdk_env.sh
 export PATH=$R/venv/bin:$PATH
@@ -31,7 +36,7 @@ echo "== colmap"
 sed -e 's/${COLMAP_VERSION}/4.2.1/; s/${GIT_COMMIT_ID}/4.2.1/; s/${GIT_COMMIT_DATE}//; s/${COLMAP_VERSION_MAJOR}/4/; s/${COLMAP_VERSION_MINOR}/2/; s/${COLMAP_VERSION_PATCH}/1/' \
   $S/colmap/src/colmap/util/version.cc.in > $B/version.cc
 emcmake cmake -S $H/entry -B $B/colmap -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$P -DCMAKE_FIND_ROOT_PATH=$P \
-  "-DCMAKE_CXX_FLAGS=$FLAGS" "-DCMAKE_C_FLAGS=$FLAGS" -DCOLMAP_WASM64=$W64 -DCOLMAP_SRC=$S/colmap -DPREFIX=$P -DBOOST_INC=$R/inc -DVERSION_CC=$B/version.cc \
+  "-DCMAKE_CXX_FLAGS=$FLAGS" "-DCMAKE_C_FLAGS=$FLAGS" -DCOLMAP_WASM64=$W64 -DCOLMAP_THREADS=$THR -DCOLMAP_SRC=$S/colmap -DPREFIX=$P -DBOOST_INC=$R/inc -DVERSION_CC=$B/version.cc \
   -DEigen3_DIR=$P/share/eigen3/cmake -Dglog_DIR=$P/lib/cmake/glog -DCeres_DIR=$P/lib/cmake/Ceres -DPoseLib_DIR=$P/lib/cmake/PoseLib > $B/colmap.log 2>&1
 cmake --build $B/colmap >> $B/colmap.log 2>&1 || { grep -E "error" $B/colmap.log | head -20; exit 1; }
 ls -la $B/colmap/colmap.wasm

@@ -1,0 +1,58 @@
+diff --git a/src/colmap/estimators/global_positioning.cc b/src/colmap/estimators/global_positioning.cc
+index dac8674f..7df2acf9 100644
+--- a/src/colmap/estimators/global_positioning.cc
++++ b/src/colmap/estimators/global_positioning.cc
+@@ -416,7 +416,8 @@ void GlobalPositioner::ParameterizeVariables(Reconstruction& reconstruction) {
+   // Do not use iterative solvers, for its suboptimal performance.
+   // TODO: Investigate whether the direct solver should be chosen
+   // adaptively based on problem scale.
+-  options_.solver_options.linear_solver_type = ceres::SPARSE_SCHUR;
++  options_.solver_options.linear_solver_type = options_.linear_solver_type;
++  options_.solver_options.preconditioner_type = options_.preconditioner_type;
+ }
+ 
+ void GlobalPositioner::ConvertBackResults(Reconstruction& reconstruction) {
+diff --git a/src/colmap/estimators/global_positioning.h b/src/colmap/estimators/global_positioning.h
+index 29deba6f..48927b8b 100644
+--- a/src/colmap/estimators/global_positioning.h
++++ b/src/colmap/estimators/global_positioning.h
+@@ -45,6 +45,11 @@ struct GlobalPositionerOptions {
+   // Disable for deterministic behavior when using a fixed random seed.
+   bool use_parameter_block_ordering = true;
+ 
++  // Linear solver of the positioning problem. SPARSE_SCHUR (direct) by default;
++  // ITERATIVE_SCHUR and CGNR use the preconditioner below.
++  ceres::LinearSolverType linear_solver_type = ceres::SPARSE_SCHUR;
++  ceres::PreconditionerType preconditioner_type = ceres::SCHUR_JACOBI;
++
+   // The options for the solver
+   ceres::Solver::Options solver_options;
+ 
+diff --git a/src/colmap/sfm/global_mapper.cc b/src/colmap/sfm/global_mapper.cc
+index db8ecbee..014eea0a 100644
+--- a/src/colmap/sfm/global_mapper.cc
++++ b/src/colmap/sfm/global_mapper.cc
+@@ -79,7 +79,7 @@ GlobalPositionerOptions GlobalMapperOptions::GlobalPositioning() const {
+   opts.solver_options.num_threads = num_threads;
+   if (random_seed >= 0) {
+     opts.random_seed = random_seed;
+-    opts.use_parameter_block_ordering = false;
++    if (!keep_positioning_ordering) opts.use_parameter_block_ordering = false;
+   }
+   return opts;
+ }
+diff --git a/src/colmap/sfm/global_mapper.h b/src/colmap/sfm/global_mapper.h
+index 4179a281..4475130c 100644
+--- a/src/colmap/sfm/global_mapper.h
++++ b/src/colmap/sfm/global_mapper.h
+@@ -76,6 +76,10 @@ struct GlobalMapperOptions {
+   // memory usage on large datasets. By default, there is no limit.
+   int keep_max_num_tracks = std::numeric_limits<int>::max();
+ 
++  // Keep the global positioner's custom Schur ordering (scales, then points,
++  // then cameras) when a seed is set. Without it a seed turns the ordering off.
++  bool keep_positioning_ordering = false;
++
+   // Thresholds for each component.
+   double max_angular_reproj_error_deg = 1.;   // for global positioning
+   double max_normalized_reproj_error = 1e-2;  // for bundle adjustment

@@ -1,8 +1,8 @@
-name: wasm32 and wasm64 builds
+name: wasm builds
 
-# Builds COLMAP for wasm32 (up to 4 GB) and wasm64 (Memory64, up to 16 GB),
-# checks both through test/wasm-smoke.mjs, and publishes the package files
-# (dist/ and wasm/) to the build-memory64 branch.
+# Builds COLMAP for each variant (wasm32 up to 4 GB; wasm64 up to 16 GB; SIMD;
+# pthreads), checks each through test/wasm-smoke.mjs with its mapper benchmark,
+# and publishes the package files (dist/ and wasm/) to the build-variants branch.
 
 on:
   push:
@@ -16,6 +16,15 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: wasm32, env: "" }
+          - { name: wasm64, env: "WASM64=1" }
+          - { name: simd, env: "SIMD=1" }
+          - { name: simd-mt, env: "SIMD=1 THREADS=1" }
+          - { name: 64-simd-mt, env: "WASM64=1 SIMD=1 THREADS=1" }
     steps:
       - uses: actions/checkout@v5
 
@@ -28,46 +37,73 @@ jobs:
 
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libboost-dev
 
-      # Toolchain, sources and both build trees; native changes rebuild incrementally.
+      # Toolchain, sources and this variant's build tree; native changes rebuild incrementally.
       - uses: actions/cache@v4
         with:
           path: .colmap
-          key: colmap-${{ hashFiles('native/fetch.sh') }}-${{ hashFiles('scripts/build-wasm.mjs', 'native/**') }}
-          restore-keys: colmap-${{ hashFiles('native/fetch.sh') }}-
+          key: colmap-${{ matrix.name }}-${{ hashFiles('native/fetch.sh') }}-${{ hashFiles('scripts/build-wasm.mjs', 'native/**') }}
+          restore-keys: |
+            colmap-${{ matrix.name }}-${{ hashFiles('native/fetch.sh') }}-
+            colmap-${{ hashFiles('native/fetch.sh') }}-
 
-      - name: wasm32
-        run: npm run build:wasm
+      - name: Build ${{ matrix.name }}
+        run: env ${{ matrix.env }} npm run build:wasm
 
-      - name: wasm64
-        run: WASM64=1 npm run build:wasm
+      - name: Smoke test and mapper benchmark
+        run: set -o pipefail; BENCH=1 node test/wasm-smoke.mjs | tee smoke-${{ matrix.name }}.txt
 
-      - name: Smoke test of both builds
-        run: node test/wasm-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-${{ matrix.name }}
+          path: |
+            wasm
+            smoke-${{ matrix.name }}.txt
+
+  publish:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wasm-*
+          merge-multiple: true
+          path: .
+
+      # The module types are the same for every variant; a variant that failed still type-checks.
+      - run: |
+          for v in colmap colmap64 colmap-simd colmap-simd-mt colmap64-simd-mt; do
+            [ -f wasm/$v.d.mts ] || cp wasm/colmap.d.mts wasm/$v.d.mts
+          done
+          ls -la wasm
+          cat smoke-*.txt
 
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: colmap-wasm-${{ github.sha }}
-          path: |
-            dist
-            wasm
-
-      - name: Publish to build-memory64
+      - name: Publish to build-variants
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
           out=$(mktemp -d)
-          cp -r dist wasm package.json LICENSE THIRD_PARTY_NOTICES.md "$out"/
+          cp -r dist wasm package.json LICENSE THIRD_PARTY_NOTICES.md smoke-*.txt "$out"/
           echo "Built from ${GITHUB_SHA} by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > "$out"/BUILD.txt
           ls -la "$out"/wasm >> "$out"/BUILD.txt
           cd "$out"
-          git init -q -b build-memory64
+          git init -q -b build-variants
           git config user.name "github-actions[bot]"
           git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -qm "Package build of ${GITHUB_SHA}"
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-memory64
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-variants

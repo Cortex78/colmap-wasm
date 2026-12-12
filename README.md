@@ -138,4 +138,14 @@ in-browser orbit-video-to-Gaussian-Splatting app.
 - `tracksPerView`: stop selecting tracks once every image has this many (`track_required_tracks_per_view`).
 - `positioningIterations`, `bundleIterations`: solver iterations of global positioning and rounds of bundle adjustment.
 
-`node test/wasm-smoke.mjs` checks both builds (SIFT, mapping of a synthetic scene with and without a track cap, and a 5 GiB allocation in wasm64). The workflow `wasm-variants.yml` builds and checks both and publishes `dist/` and `wasm/` to the `build-memory64` branch.
+## SIMD and threads
+
+`SIMD=1` adds 128-bit SIMD (`-msimd128`, with Eigen on its SSE paths through emscripten's SSE4.2 headers) and `THREADS=1` adds pthreads (a worker pool sized to the machine, mimalloc), alone or with `WASM64=1`: `wasm/colmap{64}{-simd}{-mt}.{mjs,wasm}`. Threads share memory between workers, which browsers allow only on cross-origin isolated pages (COOP `same-origin` and COEP `require-corp` or `credentialless`); `supportsThreads()` says whether the page is one. `reconstruct` and `estimatePoses` take:
+
+- `variant`: `""`, `"64"`, `"-simd"`, `"-simd-mt"` or `"64-simd-mt"`; overrides `memory64`.
+- `threads`: threads for geometric verification (pairs in parallel, each seeded on its own, so the result does not depend on the count) and the mapper (rotation averaging, global positioning and bundle adjustment through Ceres). Default all cores.
+- `positioningSolver`: `"sparse_schur"` (COLMAP's), `"iterative_schur"`, `"cgnr"` or `"sparse_normal_cholesky"`.
+- `positioningOrdering`: keep the positioner's custom Schur ordering, which COLMAP drops when a seed is set.
+- `verbose`: Ceres full reports (time in residual and Jacobian evaluation against the linear solver) in the log.
+
+`node test/wasm-smoke.mjs` checks every build present in `wasm-test/` (SIFT, mapping of a synthetic scene with and without a track cap, and a 5 GiB allocation in wasm64); with `BENCH=1` it also maps a larger scene (60 cameras on a ring, 60,000 points, 227,000 observations) for each thread count and positioning solver and prints Ceres' time split. The workflow `wasm-variants.yml` builds, checks and benchmarks each variant in its own job and publishes `dist/`, `wasm/` and the benchmark logs to the `build-variants` branch.

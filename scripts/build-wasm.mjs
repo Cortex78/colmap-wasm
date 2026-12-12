@@ -49,27 +49,28 @@ const env = { ...process.env, COLMAP_WASM_DIR: work, PYTHON: python(), BOOST_INC
 run("bash", [join(here, "fetch.sh")], { env });
 run("bash", [join(here, "build.sh")], { env });
 mkdirSync(out, { recursive: true });
-// WASM64=1: the wasm64 (Memory64) variant, as colmap64.{mjs,wasm}.
-const wasm64 = process.env.WASM64 === "1";
-const built = join(work, wasm64 ? "build64" : "build", "colmap");
-const name = wasm64 ? "colmap64" : "colmap";
+// Variants: WASM64=1 (Memory64), SIMD=1, THREADS=1, named as native/build.sh tags its
+// build tree: colmap{64}{-simd}{-mt}.{mjs,wasm}.
+const flag = (k) => process.env[k] === "1";
+const tag = (flag("WASM64") ? "64" : "") + (flag("SIMD") ? "-simd" : "") + (flag("THREADS") ? "-mt" : "");
+const built = join(work, `build${tag}`, "colmap");
+const name = `colmap${tag}`;
+// The glue loads its .wasm (and, with threads, starts its workers from itself) by name.
+const rename = (file, from, to) => writeFileSync(file, readFileSync(file, "utf8").replaceAll(from, to));
 copyFileSync(join(built, "colmap.mjs"), join(out, `${name}.mjs`));
-// The .mjs loads its .wasm by name.
 copyFileSync(join(built, "colmap.wasm"), join(out, `${name}.wasm`));
-if (wasm64) {
-  const glue = join(out, `${name}.mjs`);
-  writeFileSync(glue, readFileSync(glue, "utf8").replaceAll("colmap.wasm", "colmap64.wasm"));
+if (tag) {
+  rename(join(out, `${name}.mjs`), "colmap.wasm", `${name}.wasm`);
+  rename(join(out, `${name}.mjs`), "colmap.mjs", `${name}.mjs`);
 }
 // Node build of the same module, for test/wasm-smoke.mjs.
 mkdirSync(join(root, "wasm-test"), { recursive: true });
 copyFileSync(join(built, "colmap-node.mjs"), join(root, "wasm-test", `${name}-node.mjs`));
 copyFileSync(join(built, "colmap-node.wasm"), join(root, "wasm-test", `${name}-node.wasm`));
-{
-  const glue = join(root, "wasm-test", `${name}-node.mjs`);
-  writeFileSync(glue, readFileSync(glue, "utf8").replaceAll("colmap-node.wasm", `${name}-node.wasm`));
-}
-// Types for the Emscripten module (native/entry/web.cc's C API), the same for both variants.
-for (const types of ["colmap.d.mts", "colmap64.d.mts"]) writeFileSync(
+rename(join(root, "wasm-test", `${name}-node.mjs`), "colmap-node.wasm", `${name}-node.wasm`);
+rename(join(root, "wasm-test", `${name}-node.mjs`), "colmap-node.mjs", `${name}-node.mjs`);
+// Types for the Emscripten module (native/entry/web.cc's C API), the same for every variant.
+for (const types of new Set(["colmap.d.mts", "colmap64.d.mts", `${name}.d.mts`])) writeFileSync(
   join(out, types),
   `export interface ColmapModule {
   HEAPU8: Uint8Array;
@@ -106,4 +107,4 @@ export default function createModule(options?: {
 }): Promise<ColmapModule>;
 `,
 );
-console.log(`COLMAP wasm${wasm64 ? "64" : ""} → ${out}`);
+console.log(`COLMAP ${name} → ${out}`);

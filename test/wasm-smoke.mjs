@@ -6,14 +6,19 @@
 //
 // For each build: SIFT on a synthetic image; geometric verification, view-graph
 // calibration and the global mapper on a synthetic scene with known cameras, with
-// and without a track cap; for wasm64, an allocation past 4 GB.
+// and without a track cap; for wasm64, an allocation past 4 GB. With BENCH=1, the
+// mapper on a larger scene (cameras on a ring looking out at a cylinder of points)
+// for each build, thread count and positioning solver, with Ceres' time split.
 
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const builds = [["wasm32", "colmap-node.mjs"], ["wasm64", "colmap64-node.mjs"]].filter(([, f]) => existsSync(join(root, "wasm-test", f)));
+const builds = [
+  ["wasm32", "colmap-node.mjs"], ["wasm64", "colmap64-node.mjs"], ["wasm32 simd", "colmap-simd-node.mjs"],
+  ["wasm32 simd threads", "colmap-simd-mt-node.mjs"], ["wasm64 simd threads", "colmap64-simd-mt-node.mjs"],
+].filter(([, f]) => existsSync(join(root, "wasm-test", f)));
 if (!builds.length) throw new Error("no build in wasm-test/: run npm run build:wasm first");
 
 let failures = 0;
@@ -52,6 +57,12 @@ function scene(r, { cameras = 10, points = 2500, f = 600, W = 800, H = 600, nois
     const z = unit(sub([0, 0, 0], C)), x = unit(cross(z, [0, 0, 1])), y = cross(z, x);
     return { C, R: [x, y, z] };
   });
+  return project(r, X, cams, { f, W, H, noise });
+}
+
+/** Observations of points X in cameras, and the matches of every pair sharing 30 points or more. */
+function project(r, X, cams, { f, W, H, noise }) {
+  const cameras = cams.length;
   const obs = cams.map(({ C, R }) => {
     const kp = [], id = new Map();
     X.forEach((p, j) => {
@@ -72,6 +83,20 @@ function scene(r, { cameras = 10, points = 2500, f = 600, W = 800, H = 600, nois
       if (ab.length >= 30) matches.push({ a, b, ab: new Uint32Array(ab) });
     }
   return { cams, obs, matches, f, W, H };
+}
+
+/** Larger scene: cameras on a ring of radius 4 looking out at points near a cylinder of radius 8. */
+function ringScene(r, { cameras = 60, points = 60000, f = 600, W = 800, H = 600, noise = 0.3 } = {}) {
+  const X = Array.from({ length: points }, () => {
+    const a = 2 * Math.PI * r.u(), rad = 7 + 2 * r.u();
+    return [rad * Math.cos(a), rad * Math.sin(a), 6 * r.u() - 3];
+  });
+  const cams = Array.from({ length: cameras }, (_, i) => {
+    const a = (2 * Math.PI * i) / cameras, C = [4 * Math.cos(a), 4 * Math.sin(a), 0.3 * Math.sin(5 * a)];
+    const z = [Math.cos(a), Math.sin(a), 0], x = unit(cross(z, [0, 0, 1])), y = cross(z, x);
+    return { C, R: [x, y, z] };
+  });
+  return project(r, X, cams, { f, W, H, noise });
 }
 
 function map(m, s, options = []) {
@@ -116,10 +141,16 @@ function map(m, s, options = []) {
   return { registered, points, focal: camera[0], rot: median(rot), scale: median(ratio.map((v) => Math.abs(v / r0 - 1))) };
 }
 
+const bench = process.env.BENCH === "1";
+const benchScene = bench ? ringScene(rng(11)) : null;
+if (bench) console.log(`bench scene: ${benchScene.cams.length} cameras, ${benchScene.matches.length} pairs, ${benchScene.obs.reduce((n, o) => n + o.kp.length / 6, 0)} observations`);
+const cores = (await import("node:os")).availableParallelism();
+
 for (const [label, file] of builds) {
   console.log(`--- ${label} (${file})`);
   const { default: createModule } = await import(pathToFileURL(join(root, "wasm-test", file)).href);
-  const m = await createModule({ print: () => {}, printErr: () => {} });
+  let log = [];
+  const m = await createModule({ print: () => {}, printErr: (s) => log.push(s) });
   const r = rng(7);
 
   // SIFT on 640 × 480 grey blobs.
@@ -149,6 +180,29 @@ for (const [label, file] of builds) {
     ok(q.scale < 0.01, `${what}: median camera distance error ${(100 * q.scale).toFixed(3)} %`);
   }
 
+  if (bench) {
+    // Keys as web.cc MapOption: 5 verbose, 6 threads, 7 positioning solver.
+    const threaded = label.includes("threads");
+    const runs = threaded
+      ? [[1, 0], [2, 0], [cores, 0], [cores, 2], [cores, 3]]
+      : [[1, 0], [1, 2], [1, 3]];
+    for (const [threads, solver] of runs) {
+      log = [];
+      const t = performance.now(), q = map(m, benchScene, [0, 0, 0, 0, 0, 1, threads, solver]);
+      const s = ((performance.now() - t) / 1000).toFixed(1);
+      // Ceres FullReport lines of the positioning solve (the first full report after "global positioner").
+      const at = log.findIndex((l) => /Solving the global positioner/.test(l));
+      const report = log.slice(at), times = report.slice(report.findIndex((l) => l.includes("Time (in seconds)")));
+      const num = (lines, what) => ((lines.find((l) => l.includes(what)) ?? "").match(/([\d.]+)(?:\s+\(\d+\))?\s*$/) ?? [])[1] ?? "?";
+      const time = (what) => num(what.includes("steps") ? report : times, what);
+      const stage = (what) => (log.find((l) => l.includes(what)) ?? "").replace(/^.*\] /, "").trim();
+      console.log(`bench ${label}: ${threads} thread(s), solver ${["sparse_schur", "sparse_schur", "iterative_schur", "cgnr"][solver]}: ` +
+        `${q.registered}/${benchScene.cams.length} cameras, rot ${q.rot.toFixed(3)} deg, dist ${(100 * q.scale).toFixed(3)} %, total ${s} s; ` +
+        `positioning: Jacobian ${time("Jacobian & residual evaluation")} s, linear solver ${time("Linear solver  ")} s, total ${time("Total  ")} s, ` +
+        `iterations ${time("Successful steps")}+${time("Unsuccessful steps")}; ${stage("geometric verification in")}`);
+    }
+  }
+
   if (label === "wasm64") {
     // Past the 4 GB of wasm32: 5 GiB in one block, written at both ends.
     const size = 5 * 2 ** 30, big = at(m._malloc(size));
@@ -166,3 +220,4 @@ if (failures) {
   process.exit(1);
 }
 console.log("all checks passed");
+process.exit(0);  // the threaded builds keep their workers alive

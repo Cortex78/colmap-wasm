@@ -18,6 +18,14 @@ if(COLMAP_WASM64)
 else()
   set(MEMORY_FLAGS -sMAXIMUM_MEMORY=4GB)
 endif()
+# pthreads: a pool of workers sized to the machine, created when the module loads
+# (a worker cannot start a new one while the thread that asked for it blocks), and
+# mimalloc, which does not take a global lock on every allocation.
+option(COLMAP_THREADS "Build with pthreads" OFF)
+if(COLMAP_THREADS)
+  list(APPEND MEMORY_FLAGS -pthread "-sPTHREAD_POOL_SIZE=Math.min(64,2*navigator.hardwareConcurrency+2)"
+       -sDEFAULT_PTHREAD_STACK_SIZE=2MB -sMALLOC=mimalloc)
+endif()
 # Exports that take or return pointers: in wasm64 these convert BigInt <-> Number,
 # in wasm32 pointer results above 2 GB come back unsigned.
 set(POINTER_SIGS "SIGNATURE_CONVERSIONS=cw_error:p,cw_extract:_p__,cw_keypoints:p,cw_descriptors:p,cw_map_image:_pp_,cw_map_matches:___p_,cw_res_camera:p,cw_res_poses:p,cw_res_points:p,cw_res_tracks:p")

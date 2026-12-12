@@ -7,8 +7,26 @@ import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "
 import { SiftMatcher } from "./sift-matcher.ts";
 import type { Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
 
-const newWorker = () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
-const newWorker64 = () => new Worker(new URL("./worker64.js", import.meta.url), { type: "module" });
+/** Builds of COLMAP (see native/build.sh): 64 = Memory64, simd = 128-bit SIMD, mt = pthreads. */
+export type Variant = "" | "64" | "-simd" | "-simd-mt" | "64-simd-mt";
+const buildWorkers: Record<Variant, () => Worker> = {
+  "": () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }),
+  "64": () => new Worker(new URL("./worker64.js", import.meta.url), { type: "module" }),
+  "-simd": () => new Worker(new URL("./worker-simd.js", import.meta.url), { type: "module" }),
+  "-simd-mt": () => new Worker(new URL("./worker-simd-mt.js", import.meta.url), { type: "module" }),
+  "64-simd-mt": () => new Worker(new URL("./worker64-simd-mt.js", import.meta.url), { type: "module" }),
+};
+
+/**
+ * Whether the threaded builds can run here: they share their memory between
+ * workers, which browsers allow only on cross-origin isolated pages.
+ */
+export function supportsThreads(): boolean {
+  return typeof SharedArrayBuffer !== "undefined" && (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === true;
+}
+
+/** Linear solvers for global positioning (COLMAP uses the first). */
+export const positioningSolvers = ["sparse_schur", "iterative_schur", "cgnr", "sparse_normal_cholesky"] as const;
 
 /**
  * Whether this browser runs wasm64 (Memory64): Chrome 133+ and Firefox 134+, not
@@ -68,13 +86,15 @@ export interface ExtractOptions {
   workers?: number;
   onProgress?: (done: number, total: number) => void;
   signal?: AbortSignal;
+  /** The build that extracts (default the wasm32 one; `-simd` is the same SIFT with SIMD). */
+  variant?: Variant;
 }
 
 /** COLMAP SIFT (CPU defaults, as `colmap feature_extractor`) on every image. */
 export async function extractFeatures(images: ImageInput[], options: ExtractOptions = {}): Promise<Features[]> {
   const { masks, onProgress, signal } = options;
   const n = Math.max(1, Math.min(images.length, options.workers ?? defaultWorkers()));
-  const workers = Array.from({ length: n }, newWorker);
+  const workers = Array.from({ length: n }, buildWorkers[options.variant ?? ""]);
   const results: Features[] = new Array(images.length);
   let next = 0, done = 0;
   try {
@@ -116,6 +136,19 @@ export interface MapOptions {
   positioningIterations?: number;
   /** Rounds of bundle adjustment (`ba_num_iterations`, COLMAP default 3). */
   bundleIterations?: number;
+  /**
+   * The build to map with; overrides `memory64`. The `-mt` builds need
+   * `supportsThreads()`, the `64` builds `supportsMemory64()`.
+   */
+  variant?: Variant;
+  /** Threads for verification and the mapper on the `-mt` builds (default: all cores). */
+  threads?: number;
+  /** Linear solver of global positioning (default `sparse_schur`, as COLMAP). */
+  positioningSolver?: (typeof positioningSolvers)[number];
+  /** Keep the positioner's custom Schur ordering, which COLMAP drops when a seed is set. */
+  positioningOrdering?: boolean;
+  /** Ceres full reports (time per solver stage) and COLMAP's detailed log. */
+  verbose?: boolean;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -137,9 +170,16 @@ export async function reconstruct(
   if (features.some((f) => f.width !== width || f.height !== height)) throw new Error("All images must have the same size (one shared camera).");
   const wide = options.memory64 === true || (options.memory64 === "auto" && supportsMemory64());
   if (wide && !supportsMemory64()) throw new Error("This browser has no wasm64 (Memory64); use Chrome 133+ or Firefox 134+, or memory64: false.");
-  const w = wide ? newWorker64() : newWorker();
+  const variant: Variant = options.variant ?? (wide ? "64" : "");
+  if (variant.endsWith("-mt") && !supportsThreads()) throw new Error("The threaded builds need a cross-origin isolated page (COOP and COEP headers).");
+  if (variant.startsWith("64") && !supportsMemory64()) throw new Error("This browser has no wasm64 (Memory64).");
+  const w = buildWorkers[variant]();
   // Keys as native/entry/web.cc MapOption.
-  const mapOptions = [options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations].map((v) => v ?? 0);
+  const solver = options.positioningSolver ? positioningSolvers.indexOf(options.positioningSolver) + 1 : 0;
+  const mapOptions = [
+    options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations,
+    options.positioningOrdering ? 1 : 0, options.verbose ? 1 : 0, options.threads, solver,
+  ].map((v) => v ?? 0);
   let r: MapMessage;
   try {
     r = await request<MapMessage>(
@@ -216,8 +256,11 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations } = options;
-  const reconstruction = await reconstruct(names, features, matches, { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, onLog: options.onLog, signal });
+  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose } = options;
+  const reconstruction = await reconstruct(names, features, matches, {
+    seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
+    variant, threads, positioningSolver, positioningOrdering, verbose, onLog: options.onLog, signal,
+  });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };
 }

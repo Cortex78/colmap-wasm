@@ -13,6 +13,7 @@
 #include "colmap/scene/reconstruction_manager.h"
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/threading.h"
 #include "colmap/util/timer.h"
 
 #include <emscripten/emscripten.h>
@@ -69,9 +70,20 @@ enum MapOption : int {
   kTrackRequiredTracksPerView = 1,    // GlobalMapperOptions::track_required_tracks_per_view
   kPositioningMaxNumIterations = 2,   // global_positioning.solver_options.max_num_iterations
   kBundleAdjustmentNumIterations = 3, // GlobalMapperOptions::ba_num_iterations
-  kNumMapOptions = 4,
+  kPositioningOrdering = 4,           // > 0: the positioner's custom Schur ordering, as without a seed
+  kVerbose = 5,                       // > 0: Ceres full reports (time per stage) in the log
+  kNumThreads = 6,                    // threads for verification and the mapper (threaded builds)
+  kPositioningSolver = 7,             // 1 SPARSE_SCHUR, 2 ITERATIVE_SCHUR, 3 CGNR, 4 SPARSE_NORMAL_CHOLESKY
+  kNumMapOptions = 8,
 };
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+constexpr int kDefaultThreads = -1;  // all cores
+#else
+constexpr int kDefaultThreads = 1;
+#endif
 double g_map_options[kNumMapOptions];
+int Threads() { return g_map_options[kNumThreads] > 0 ? static_cast<int>(g_map_options[kNumThreads]) : kDefaultThreads; }
 
 }  // namespace
 
@@ -189,15 +201,30 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
       for (size_t i = 0; i < kps.size(); ++i) p[i] = {kps[i].x, kps[i].y};
     }
     {
-      DatabaseTransaction transaction(g_db.get());
-      for (auto& [pair_id, matches] : g_db->ReadAllMatches()) {
+      // Each pair is independent (its RANSAC is seeded on its own), so pairs run in
+      // parallel on threaded builds; results are written in pair order afterwards.
+      const auto all = g_db->ReadAllMatches();
+      std::vector<TwoViewGeometry> tvgs(all.size());
+      const auto verify = [&](size_t k) {
+        const auto& [pair_id, matches] = all[k];
         const auto [id1, id2] = PairIdToImagePair(pair_id);
         TwoViewGeometry tvg;
         if (matches.size() < static_cast<size_t>(geometry.min_num_inliers)) {
           tvg.config = TwoViewGeometry::DEGENERATE;
         } else {
-          tvg = EstimateTwoViewGeometry(g_camera, points[id1], g_camera, points[id2], matches, geometry);
+          tvg = EstimateTwoViewGeometry(g_camera, points.at(id1), g_camera, points.at(id2), matches, geometry);
         }
+        tvgs[k] = std::move(tvg);
+      };
+      {
+        ThreadPool pool(Threads());
+        for (size_t k = 0; k < all.size(); ++k) pool.AddTask(verify, k);
+        pool.Wait();
+      }
+      DatabaseTransaction transaction(g_db.get());
+      for (size_t k = 0; k < all.size(); ++k) {
+        const auto [id1, id2] = PairIdToImagePair(all[k].first);
+        TwoViewGeometry& tvg = tvgs[k];
         if (tvg.config == TwoViewGeometry::UNDEFINED) continue;
         if (tvg.config == TwoViewGeometry::DEGENERATE ||
             tvg.inlier_matches.size() < static_cast<size_t>(geometry.min_num_inliers)) {
@@ -212,6 +239,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     timer.Restart();
     ViewGraphCalibrationOptions calibration;
     calibration.random_seed = seed;
+    calibration.solver_options.num_threads = Threads();
     if (!CalibrateViewGraph(calibration, g_db.get())) {
       std::fprintf(stderr, "[colmap] view graph calibration failed, continuing without it\n");
     }
@@ -219,8 +247,19 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     // `colmap global_mapper`
     timer.Restart();
     GlobalPipelineOptions options;
-    options.num_threads = 1;
+    options.num_threads = Threads();
     options.random_seed = seed;
+    options.mapper.keep_positioning_ordering = g_map_options[kPositioningOrdering] > 0;
+    {
+      auto& gp = options.mapper.global_positioning;
+      switch (static_cast<int>(g_map_options[kPositioningSolver])) {
+        case 2: gp.linear_solver_type = ceres::ITERATIVE_SCHUR; gp.preconditioner_type = ceres::SCHUR_JACOBI; break;
+        case 3: gp.linear_solver_type = ceres::CGNR; gp.preconditioner_type = ceres::JACOBI; break;
+        case 4: gp.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY; break;
+        default: break;  // SPARSE_SCHUR
+      }
+    }
+    FLAGS_v = g_map_options[kVerbose] > 0 ? 2 : 0;
     const auto set = [](MapOption key, int* field) {
       if (g_map_options[key] > 0) *field = static_cast<int>(g_map_options[key]);
     };

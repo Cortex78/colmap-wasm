@@ -21,7 +21,7 @@ Options as COLMAP sets them: `max_num_iterations = 100`, `function_tolerance = 1
 3. Jacobi scaling, fixed at iteration 0 from the corrected Jacobian: per column `sigma = 1 / (1 + |column|)`. The three columns of a centre (or a point) have the same norm, so `sigma` is one number per centre, per point and per scale.
 4. LM diagonal, recomputed after each accepted step and reused after a rejected one: `diag = clamp(squared column norms of the scaled Jacobian, 1e-6, 1e32)`, `D^2 = diag / radius`.
 5. Step: solve `(J^T J + D^2) y = J^T r` in scaled variables; `delta = -sigma * y`. Model decrease `m = -(J y') . (r + J y' / 2)` with `y' = -y`; the step is invalid if `m <= 0`.
-6. Bounds: the problem is constrained, so an Armijo line search (cubic interpolation, sufficient decrease `1e-4`, contraction between `1e-3` and `0.6`, at most 20 steps) runs along `delta` from step length 1, each trial point projected onto `s >= 1e-5`.
+6. Bounds: the problem is constrained, so an Armijo line search (sufficient decrease `1e-4`, contraction between `1e-3` and `0.6`, at most 20 steps; on failure the full step is kept) runs along `delta` from step length 1, each trial point projected onto `s >= 1e-5`. Each new trial step minimises the polynomial through the cost and its slope along `delta` at step 0, the current trial and the previous one (degree 3, then 5), over the contraction interval: at its critical points, the interval's ends and middle, and the samples inside it.
 7. Tests, in Ceres' order: parameter tolerance (after one success) `|x' - x| <= 1e-8 (|x| + 1e-8)`; function tolerance `|F - F'| <= 1e-5 F`, which stops without taking the step; then step quality `rho = (F - F') / m`.
 8. Accept if `rho > 1e-3`: `radius = min(1e16, radius / max(1/3, 1 - (2 rho - 1)^3))`, decrease factor back to 2. Reject: `radius /= factor`, `factor *= 2`. Stop at 100 iterations (accepted and rejected), at a gradient max norm of `1e-10` or a radius below `1e-32`.
 
@@ -39,7 +39,7 @@ Second elimination, each point (points share no residual): `A_j + D_X^2 I` is a 
 
 The centre system `S y_c = g_c` is dense, `3 n_c` unknowns (Garden 555, Kitchen 837), and singular in translation but for the LM damping, so it is solved in double precision. Back-substitution: `y_X_j = (A_j + D_X^2)^-1 (g_X_j - sum_k B_k^T y_c)`, `y_s_k = g (b_s - h_c . y_c - h_X . y_X)`.
 
-These are Ceres' steps; only the order of the sums differs. The translation gauge changes no residual, so the step's mean translation is removed after the solve.
+These are Ceres' steps; only the order of the sums differs. On the GPU, `S` is assembled in single precision, which can leave its translation directions slightly indefinite once the trust region is large; a penalty `1e-6 * mean(diag S)` on the three translation directions (in scaled variables, `1 / sigma_c` per centre) keeps the factorisation definite and changes no residual, since a common translation of all centres and points leaves every residual as it is.
 
 ## Work per iteration and where it runs
 

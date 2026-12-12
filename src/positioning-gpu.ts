@@ -523,9 +523,11 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       const camOut = await readback(device.createCommandEncoder(), B.camOut, 48 * nc);
       const tc = performance.now();
       tAssemble += tc - ta;
-      // Symmetric part, gauge-free in exact arithmetic but for the damping; f32 assembly can make the
-      // translation directions slightly indefinite, so they get a small penalty if the factorisation fails.
-      for (let r = 0; r < n; r++) for (let c = 0; c <= r; c++) Sd[r * n + c] = 0.5 * (S[r * n + c] + S[c * n + r]);
+      // Symmetric part. The system is singular in translation but for the damping, and single-precision
+      // assembly can leave those directions slightly indefinite, so they get a small penalty, which changes
+      // no residual: the step's translation is free.
+      let tr = 0;
+      for (let r = 0; r < n; r++) { for (let c = 0; c <= r; c++) Sd[r * n + c] = 0.5 * (S[r * n + c] + S[c * n + r]); tr += Sd[r * n + r]; }
       const gc = new Float64Array(n);
       for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) gc[3 * i + e] = camOut[12 * i + 9 + e];
       if (iterations === 1 && o.debug) {
@@ -533,13 +535,7 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
         for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) full[r * n + c] = S[r * n + c];
         o.debug(full, gc);
       }
-      let ok = cholesky(Sd, n, 0, sigC);
-      if (!ok) {
-        for (let r = 0; r < n; r++) for (let c = 0; c <= r; c++) Sd[r * n + c] = 0.5 * (S[r * n + c] + S[c * n + r]);
-        let tr = 0;
-        for (let r = 0; r < n; r++) tr += Sd[r * n + r];
-        ok = cholesky(Sd, n, 1e-6 * tr / n, sigC);
-      }
+      const ok = cholesky(Sd, n, 1e-6 * tr / n, sigC);
       if (ok) solveCholesky(Sd, n, gc, ycd);
       tChol += performance.now() - tc;
       if (!ok) { radius /= decreaseFactor; decreaseFactor *= 2; continue; }

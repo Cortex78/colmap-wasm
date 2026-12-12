@@ -30,8 +30,9 @@ jobs:
           - { name: sse, env: "SIMD=2" }
           - { name: simd-mt, env: "SIMD=1 THREADS=1" }
           - { name: 64-simd-mt, env: "WASM64=1 SIMD=1 THREADS=1" }
-          - { name: jspi, env: "JSPI=1" }
-          - { name: 64-jspi, env: "WASM64=1 JSPI=1" }
+          # The JSPI builds also build GLOMAP 1.2.0 (native/glomap) as glomap{64}-jspi.
+          - { name: jspi, env: "JSPI=1 GLOMAP=1" }
+          - { name: 64-jspi, env: "WASM64=1 JSPI=1 GLOMAP=1" }
     steps:
       - uses: actions/checkout@v5
 

@@ -34,6 +34,24 @@ export interface MapMessage {
   points: Float64Array;
   /** Per point: track length, then (image, keypoint) pairs. */
   tracks: Int32Array;
+  /** Verification only (map option 12): the SQLite database, as `colmap exhaustive_matcher` leaves it. */
+  database?: Uint8Array;
 }
 
-export type WorkerMessage = FeaturesMessage | MapMessage | { kind: "log"; text: string } | { kind: "error"; text: string };
+/** To the GLOMAP worker (glomap-worker.ts): `glomap mapper` on a database. */
+export interface GlomapRequest {
+  kind: "glomap";
+  database: Uint8Array;
+  verbose?: boolean;
+}
+
+/** From the GLOMAP worker: the number of registered images and the model as COLMAP's binary files. */
+export interface GlomapMessage {
+  kind: "glomap";
+  registered: number;
+  cameras: Uint8Array;
+  images: Uint8Array;
+  points3D: Uint8Array;
+}
+
+export type WorkerMessage = FeaturesMessage | MapMessage | GlomapMessage | { kind: "log"; text: string } | { kind: "error"; text: string };

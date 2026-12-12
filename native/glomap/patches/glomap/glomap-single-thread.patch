@@ -1,0 +1,17 @@
+diff --git a/glomap/estimators/optimization_base.h b/glomap/estimators/optimization_base.h
+index c6a67ab..325077c 100644
+--- a/glomap/estimators/optimization_base.h
++++ b/glomap/estimators/optimization_base.h
+@@ -16,7 +16,12 @@ struct OptimizationBaseOptions {
+   ceres::Solver::Options solver_options;
+ 
+   OptimizationBaseOptions() {
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    // WebAssembly without threads: Ceres would try to start them.
++    solver_options.num_threads = 1;
++#else
+     solver_options.num_threads = std::thread::hardware_concurrency();
++#endif
+     solver_options.max_num_iterations = 100;
+     solver_options.minimizer_progress_to_stdout = false;
+     solver_options.function_tolerance = 1e-5;

@@ -11,6 +11,7 @@
 #include "colmap/feature/sift.h"
 #include "colmap/math/random.h"
 #include "colmap/scene/database.h"
+#include "colmap/scene/database_sqlite.h"
 #include "colmap/scene/reconstruction_manager.h"
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/logging.h"
@@ -62,6 +63,7 @@ Camera g_camera;                                   // the shared camera, once cr
 rig_t g_rig_id = kInvalidRigId;                    // its rig
 std::unordered_map<image_t, Camera> g_image_camera;  // each image's camera, for verification
 std::vector<double> g_intrinsics;                  // by input index: f, cx, cy, k
+std::vector<uint8_t> g_db_bytes;                   // the database after verification (kVerifyOnly)
 std::vector<image_t> g_image_ids;  // by input index
 std::vector<double> g_poses;       // by input index: registered, R (row-major), t
 std::vector<double> g_points;      // x, y, z, error
@@ -85,7 +87,9 @@ enum MapOption : int {
   kCameraModel = 11,                  // set before cw_map_image: 0 one SIMPLE_PINHOLE camera, 1 a SIMPLE_RADIAL
                                       // camera per image (feature_extractor's default), 2 one SIMPLE_RADIAL
                                       // camera, 3 a SIMPLE_PINHOLE camera per image
-  kNumMapOptions = 12,
+  kVerifyOnly = 12,                   // > 0: cw_map_run stops after geometric verification and keeps the
+                                      // database's bytes for cw_map_db (for GLOMAP, glomap.mjs)
+  kNumMapOptions = 13,
 };
 
 double g_map_options[kNumMapOptions];
@@ -537,6 +541,15 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
       }
     }
     std::fprintf(stderr, "[colmap] geometric verification in %.1f s\n", timer.ElapsedSeconds());
+    if (g_map_options[kVerifyOnly] > 0) {
+      // As `colmap exhaustive_matcher` leaves it: keypoints, matches and two-view geometries.
+      g_db_bytes = SerializeSqliteDatabase(*g_db);
+      g_poses.assign(g_image_ids.size() * 13, 0);
+      g_intrinsics.assign(g_image_ids.size() * 4, 0);
+      g_points.clear();
+      g_tracks.clear();
+      return 0;
+    }
     // `colmap view_graph_calibrator`, seeded (natively it is not)
     timer.Restart();
     ViewGraphCalibrationOptions calibration;
@@ -655,6 +668,9 @@ EMSCRIPTEN_KEEPALIVE int cw_two_view_sizes(int which) {
 }
 
 EMSCRIPTEN_KEEPALIVE const double* cw_res_camera() { return g_camera_params; }
+/** The database's bytes after a kVerifyOnly run (an SQLite file), and their size. */
+EMSCRIPTEN_KEEPALIVE const uint8_t* cw_map_db() { return g_db_bytes.data(); }
+EMSCRIPTEN_KEEPALIVE double cw_map_db_size() { return static_cast<double>(g_db_bytes.size()); }
 /** Per input index: focal length, principal point, radial distortion k (0 for SIMPLE_PINHOLE); zeros if unregistered. */
 EMSCRIPTEN_KEEPALIVE const double* cw_res_intrinsics() { return g_intrinsics.data(); }
 EMSCRIPTEN_KEEPALIVE const double* cw_res_poses() { return g_poses.data(); }
@@ -667,6 +683,7 @@ EMSCRIPTEN_KEEPALIVE const int32_t* cw_res_tracks() { return g_tracks.data(); }
 EMSCRIPTEN_KEEPALIVE void cw_map_end() {
   g_db.reset();
   g_image_camera.clear();
+  std::vector<uint8_t>().swap(g_db_bytes);
   std::vector<double>().swap(g_poses);
   std::vector<double>().swap(g_intrinsics);
   std::vector<double>().swap(g_points);

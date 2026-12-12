@@ -70,6 +70,45 @@ copyFileSync(join(built, "colmap-node.mjs"), join(root, "wasm-test", `${name}-no
 copyFileSync(join(built, "colmap-node.wasm"), join(root, "wasm-test", `${name}-node.wasm`));
 rename(join(root, "wasm-test", `${name}-node.mjs`), "colmap-node.wasm", `${name}-node.wasm`);
 rename(join(root, "wasm-test", `${name}-node.mjs`), "colmap-node.mjs", `${name}-node.mjs`);
+// GLOMAP=1: also GLOMAP 1.2.0 on its own COLMAP (native/glomap), as glomap{tag}.{mjs,wasm} and
+// a Node build in wasm-test/.
+if (flag("GLOMAP")) {
+  run("bash", [join(here, "glomap", "build.sh")], { env });
+  const gbuilt = join(work, `build${tag}`, "glomap"), gname = `glomap${tag}`;
+  copyFileSync(join(gbuilt, "glomap.mjs"), join(out, `${gname}.mjs`));
+  copyFileSync(join(gbuilt, "glomap.wasm"), join(out, `${gname}.wasm`));
+  if (tag) {
+    rename(join(out, `${gname}.mjs`), "glomap.wasm", `${gname}.wasm`);
+    rename(join(out, `${gname}.mjs`), "glomap.mjs", `${gname}.mjs`);
+  }
+  copyFileSync(join(gbuilt, "glomap-node.mjs"), join(root, "wasm-test", `${gname}-node.mjs`));
+  copyFileSync(join(gbuilt, "glomap-node.wasm"), join(root, "wasm-test", `${gname}-node.wasm`));
+  rename(join(root, "wasm-test", `${gname}-node.mjs`), "glomap-node.wasm", `${gname}-node.wasm`);
+  writeFileSync(join(out, `${gname}.d.mts`), `export interface GlomapModule {
+  HEAPU8: Uint8Array;
+  HEAPF64: Float64Array;
+  _malloc(size: number): number;
+  _free(ptr: number): void;
+  _gl_error(): number;
+  /** Option for the next run: 0 verbose. */
+  _gl_option(key: number, value: number): number;
+  /** \`glomap mapper\` on an SQLite database's bytes; the number of registered images, -1 on error (a Promise in JSPI builds). */
+  _gl_run(db: number, size: number): number | Promise<number>;
+  /** The model's files: 0 cameras.bin, 1 images.bin, 2 points3D.bin. */
+  _gl_res_file(which: number): number;
+  _gl_res_file_size(which: number): number;
+  _gl_end(): void;
+  UTF8ToString(ptr: number): string;
+}
+export default function createModule(options?: {
+  print?: (s: string) => void;
+  printErr?: (s: string) => void;
+  onAbort?: (what: unknown) => void;
+  locateFile?: (path: string, prefix: string) => string;
+}): Promise<GlomapModule>;
+`);
+  console.log(`GLOMAP ${gname} → ${out}`);
+}
 // Types for the Emscripten module (native/entry/web.cc's C API), the same for every variant.
 for (const types of new Set(["colmap.d.mts", "colmap64.d.mts", `${name}.d.mts`])) writeFileSync(
   join(out, types),
@@ -94,6 +133,9 @@ for (const types of new Set(["colmap.d.mts", "colmap64.d.mts", `${name}.d.mts`])
   _cw_res_camera(): number;
   /** Per input index: focal length, principal point, radial distortion (4 doubles). */
   _cw_res_intrinsics(): number;
+  /** After a run with map option 12 (verification only): the database's SQLite bytes and their size. */
+  _cw_map_db(): number;
+  _cw_map_db_size(): number;
   _cw_res_poses(): number;
   _cw_res_num_points(): number;
   _cw_res_points(): number;

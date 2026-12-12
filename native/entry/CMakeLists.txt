@@ -41,8 +41,8 @@ if(COLMAP_JSPI)
 endif()
 # Exports that take or return pointers: in wasm64 these convert BigInt <-> Number,
 # in wasm32 pointer results above 2 GB come back unsigned.
-set(POINTER_SIGS "SIGNATURE_CONVERSIONS=cw_error:p,cw_extract:_p__,cw_keypoints:p,cw_descriptors:p,cw_map_image:_pp_,cw_map_matches:___p_,cw_res_camera:p,cw_res_intrinsics:p,cw_res_poses:p,cw_res_points:p,cw_res_tracks:p,cw_two_view:__ppp_p_p_pp")
-set(WEB_EXPORTS _malloc,_free,_cw_error,_cw_extract,_cw_keypoints,_cw_descriptors,_cw_map_begin,_cw_map_option,_cw_map_image,_cw_map_matches,_cw_map_run,_cw_res_camera,_cw_res_intrinsics,_cw_res_poses,_cw_res_num_points,_cw_res_points,_cw_res_tracks_size,_cw_res_tracks,_cw_map_end,_cw_two_view,_cw_two_view_sizes)
+set(POINTER_SIGS "SIGNATURE_CONVERSIONS=cw_error:p,cw_extract:_p__,cw_keypoints:p,cw_descriptors:p,cw_map_image:_pp_,cw_map_matches:___p_,cw_res_camera:p,cw_map_db:p,cw_res_intrinsics:p,cw_res_poses:p,cw_res_points:p,cw_res_tracks:p,cw_two_view:__ppp_p_p_pp")
+set(WEB_EXPORTS _malloc,_free,_cw_error,_cw_extract,_cw_keypoints,_cw_descriptors,_cw_map_begin,_cw_map_option,_cw_map_image,_cw_map_matches,_cw_map_run,_cw_res_camera,_cw_map_db,_cw_map_db_size,_cw_res_intrinsics,_cw_res_poses,_cw_res_num_points,_cw_res_points,_cw_res_tracks_size,_cw_res_tracks,_cw_map_end,_cw_two_view,_cw_two_view_sizes)
 
 find_package(Eigen3 REQUIRED NO_MODULE)
 find_package(glog REQUIRED)

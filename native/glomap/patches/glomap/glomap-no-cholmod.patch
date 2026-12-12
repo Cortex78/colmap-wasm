@@ -1,0 +1,45 @@
+diff --git a/glomap/estimators/global_rotation_averaging.cc b/glomap/estimators/global_rotation_averaging.cc
+index c78ee1c..4d185c1 100644
+--- a/glomap/estimators/global_rotation_averaging.cc
++++ b/glomap/estimators/global_rotation_averaging.cc
+@@ -537,7 +537,11 @@ bool RotationEstimator::SolveIRLS(const ViewGraph& view_graph,
+                                   std::unordered_map<frame_t, Frame>& frames,
+                                   std::unordered_map<image_t, Image>& images) {
+   // TODO: Determine what is the best solver for this part
++#ifdef COLMAP_NO_CHOLMOD
++  Eigen::SimplicialLLT<Eigen::SparseMatrix<double>> llt;
++#else
+   Eigen::CholmodSupernodalLLT<Eigen::SparseMatrix<double>> llt;
++#endif
+ 
+   llt.analyzePattern(sparse_matrix_.transpose() * sparse_matrix_);
+ 
+diff --git a/glomap/math/l1_solver.h b/glomap/math/l1_solver.h
+index 1327bca..01fa0e9 100644
+--- a/glomap/math/l1_solver.h
++++ b/glomap/math/l1_solver.h
+@@ -7,7 +7,11 @@
+ #include <colmap/util/logging.h>
+ 
+ #include <Eigen/Cholesky>
++#ifndef COLMAP_NO_CHOLMOD
+ #include <Eigen/CholmodSupport>
++#else
++#include <Eigen/SparseCholesky>
++#endif
+ #include <Eigen/Core>
+ 
+ // An L1 norm (|| A * x - b ||_1) approximation solver based on ADMM
+@@ -99,7 +103,12 @@ class L1Solver {
+ 
+   // Cholesky linear solver. Since our linear system will be a SPD matrix we can
+   // utilize the Cholesky factorization.
++#ifdef COLMAP_NO_CHOLMOD
++  // No SuiteSparse (WebAssembly): Eigen's simplicial LLT, the same factorisation.
++  Eigen::SimplicialLLT<Eigen::SparseMatrix<double>> linear_solver_;
++#else
+   Eigen::CholmodSupernodalLLT<Eigen::SparseMatrix<double>> linear_solver_;
++#endif
+ 
+   static Eigen::VectorXd Shrinkage(const Eigen::VectorXd& vec,
+                                    const double kappa) {

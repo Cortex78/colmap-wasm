@@ -10,8 +10,13 @@ export interface Features {
   keypoints: Float32Array;
   /** count × 128: COLMAP's uint8 SIFT descriptors. */
   descriptors: Uint8Array;
-  /** count × 3: RGB at each keypoint. */
+  /** count × 3: RGB at each keypoint (the pixel it falls in). */
   colors: Uint8Array;
+  /**
+   * count × 3: RGB at each keypoint as COLMAP samples it for point colours (bilinear at
+   * (x − 0.5, y − 0.5), unrounded; NaN where COLMAP's sampler declines). See `pointColor`.
+   */
+  colorSamples?: Float32Array;
 }
 
 /** Raw (unverified) matches between images `a` and `b`. */

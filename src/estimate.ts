@@ -3,7 +3,8 @@
 // global mapper in a worker.
 
 import { exhaustivePairs } from "./pairs.ts";
-import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
+import { fromColmapModel, pointColor, readColmapBinary } from "./colmap-files.ts";
+import type { FeaturesMessage, GlomapMessage, GlomapRequest, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
 import type { Camera, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
 
@@ -54,7 +55,7 @@ export function supportsMemory64(): boolean {
 const aborted = () => new DOMException("cancelled", "AbortError");
 
 /** One request on a worker; rejects on its errors and on `signal`. */
-function request<T extends WorkerMessage>(w: Worker, req: WorkerRequest, log?: (s: string) => void, signal?: AbortSignal): Promise<T> {
+function request<T extends WorkerMessage>(w: Worker, req: WorkerRequest | GlomapRequest, log?: (s: string) => void, signal?: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(aborted());
     const abort = () => reject(aborted());
@@ -63,7 +64,7 @@ function request<T extends WorkerMessage>(w: Worker, req: WorkerRequest, log?: (
       const m = ev.data;
       if (m.kind === "log") return log?.(m.text);
       signal?.removeEventListener("abort", abort);
-      if (m.kind === "error") reject(new Error(`COLMAP: ${m.text}`));
+      if (m.kind === "error") reject(new Error(m.text.startsWith("GLOMAP") ? m.text : `COLMAP: ${m.text}`));
       else resolve(m as T);
     };
     // A worker the browser stops (often for lack of memory) gets no message.
@@ -126,6 +127,16 @@ export async function extractFeatures(images: ImageInput[], options: ExtractOpti
 }
 
 export interface MapOptions {
+  /**
+   * The mapper: COLMAP 4.2.1's global mapper ("colmap", the default), or GLOMAP 1.2.0 on COLMAP
+   * 3.13.0.dev0 ("glomap"), as PERF-GS runs it (`glomap mapper` on the verified database, without
+   * its descriptors and pose_priors tables). "glomap" maps with the -jspi builds (`supportsJSPI()`):
+   * verification in COLMAP's worker, then GLOMAP in its own; `cameraModel` defaults to
+   * "simple_radial_per_image" there, as `colmap feature_extractor` makes the cameras. Of the other
+   * options it takes `seed` (verification only: GLOMAP seeds itself as natively), `memory64`,
+   * `variant`, `pairWorkers` and `verbose`.
+   */
+  mapper?: "colmap" | "glomap";
   /** Seed for every RANSAC and the mapper (default 0): the same input gives the same cameras. */
   seed?: number;
   /**
@@ -212,7 +223,10 @@ export async function reconstruct(
   if (features.some((f) => f.width !== width || f.height !== height)) throw new Error("All images must have the same size (one shared camera).");
   const wide = options.memory64 === true || (options.memory64 === "auto" && supportsMemory64());
   if (wide && !supportsMemory64()) throw new Error("This browser has no wasm64 (Memory64); use Chrome 133+ or Firefox 134+, or memory64: false.");
-  const variant: Variant = options.variant ?? (wide ? "64" : "");
+  const glomap = options.mapper === "glomap";
+  const variant: Variant = options.variant ?? (glomap ? (wide ? "64-jspi" : "-jspi") : wide ? "64" : "");
+  if (glomap && !variant.endsWith("-jspi")) throw new Error("GLOMAP maps with the -jspi builds (variant \"-jspi\" or \"64-jspi\").");
+  const cameraModel = options.cameraModel ?? (glomap ? "simple_radial_per_image" : "simple_pinhole");
   if (variant.endsWith("-mt") && !supportsThreads()) throw new Error("The threaded builds need a cross-origin isolated page (COOP and COEP headers).");
   if (variant.startsWith("64") && !supportsMemory64()) throw new Error("This browser has no wasm64 (Memory64).");
   if (variant.endsWith("-jspi") && !supportsJSPI()) throw new Error("The -jspi builds need JavaScript Promise Integration (Chrome 137+).");
@@ -225,7 +239,8 @@ export async function reconstruct(
     options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
     variant.endsWith("-jspi") ? pairWorkerCount(options.pairWorkers) : 0,
     variant.endsWith("-jspi") && options.bundleAdjustment ? 1 + ["gpu", "cpu", "check"].indexOf(options.bundleAdjustment) : 0,
-    ["simple_pinhole", "simple_radial_per_image", "simple_radial", "simple_pinhole_per_image"].indexOf(options.cameraModel ?? "simple_pinhole"),
+    ["simple_pinhole", "simple_radial_per_image", "simple_radial", "simple_pinhole_per_image"].indexOf(cameraModel),
+    glomap ? 1 : 0,
   ].map((v) => v ?? 0);
   let r: MapMessage;
   try {
@@ -238,8 +253,21 @@ export async function reconstruct(
   } finally {
     w.terminate();
   }
-  const radial = options.cameraModel === "simple_radial_per_image" || options.cameraModel === "simple_radial";
-  const perImage = options.cameraModel === "simple_radial_per_image" || options.cameraModel === "simple_pinhole_per_image";
+  if (glomap) {
+    if (!r.database) throw new Error("COLMAP returned no database");
+    const g = variant.startsWith("64")
+      ? new Worker(new URL("./glomap64-worker.js", import.meta.url), { type: "module" })
+      : new Worker(new URL("./glomap-worker.js", import.meta.url), { type: "module" });
+    let files: GlomapMessage;
+    try {
+      files = await request<GlomapMessage>(g, { kind: "glomap", database: r.database, verbose: options.verbose }, options.onLog, options.signal);
+    } finally {
+      g.terminate();
+    }
+    return fromColmapModel(readColmapBinary(files), names, features);
+  }
+  const radial = cameraModel === "simple_radial_per_image" || cameraModel === "simple_radial";
+  const perImage = cameraModel === "simple_radial_per_image" || cameraModel === "simple_pinhole_per_image";
   const cameraOf = (i: number): Camera => {
     const q = r.intrinsics.subarray(4 * i, 4 * i + 4);
     return { model: radial ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE", width, height, focal: q[0], cx: q[1], cy: q[2], ...(radial ? { k: q[3] } : {}) };
@@ -255,9 +283,7 @@ export async function reconstruct(
     const len = r.tracks[at++];
     const track: [number, number][] = [];
     for (let k = 0; k < len; k++, at += 2) track.push([r.tracks[at], r.tracks[at + 1]]);
-    const [i0, k0] = track[0];
-    const c = features[i0].colors.subarray(3 * k0, 3 * k0 + 3);
-    points.push({ xyz: [r.points[4 * j], r.points[4 * j + 1], r.points[4 * j + 2]], color: [c[0], c[1], c[2]], error: r.points[4 * j + 3], track });
+    points.push({ xyz: [r.points[4 * j], r.points[4 * j + 1], r.points[4 * j + 2]], color: pointColor(features, track), error: r.points[4 * j + 3], track });
   }
   const first = images.findIndex((im) => im.registered);
   const camera: Camera = first >= 0 ? cameraOf(first) : { model: radial ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE", width, height, focal: r.camera[0], cx: r.camera[1], cy: r.camera[2] };
@@ -310,9 +336,9 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment } = options;
+  const { mapper, seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment } = options;
   const reconstruction = await reconstruct(names, features, matches, {
-    seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
+    mapper, seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
     variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment, onLog: options.onLog, signal,
   });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });

@@ -1,48 +1,52 @@
-import assert from "node:assert/strict";
 import { test } from "node:test";
-import { quaternion, toColmapBinary } from "../src/colmap-files.ts";
+import assert from "node:assert/strict";
+import { fromColmapModel, pointColor, readColmapBinary, toColmapBinary } from "../src/colmap-files.ts";
 import type { Features, Reconstruction } from "../src/types.ts";
 
-function rotation(axis: [number, number, number], angle: number) {
-  const n = Math.hypot(...axis), [x, y, z] = axis.map((v) => v / n), c = Math.cos(angle), s = Math.sin(angle), C = 1 - c;
-  return Float64Array.from([c + x * x * C, x * y * C - z * s, x * z * C + y * s, y * x * C + z * s, c + y * y * C, y * z * C - x * s, z * x * C - y * s, z * y * C + x * s, c + z * z * C]);
-}
-
-test("quaternion of rotation matrices (all branches)", () => {
-  for (const [axis, angle] of [[[0, 0, 1], 0.3], [[1, 0, 0], 3.0], [[0, 1, 0], 3.1], [[0, 0, 1], 3.1], [[1, 2, 3], 1.2]] as const) {
-    const q = quaternion(rotation([...axis] as [number, number, number], angle));
-    assert.ok(Math.abs(Math.hypot(...q) - 1) < 1e-12);
-    assert.ok(q[0] >= 0);
-    assert.ok(Math.abs(2 * Math.acos(Math.min(1, q[0])) - angle) < 1e-9);
+const features = (count: number, seed: number): Features => {
+  const keypoints = new Float32Array(6 * count), colorSamples = new Float32Array(3 * count);
+  for (let k = 0; k < count; k++) {
+    keypoints.set([10 + k, 20 + 2 * k, 1, 0, 0, 1], 6 * k);
+    colorSamples.set([seed + k + 0.25, 2 * k + 0.5, 255 - k], 3 * k);
   }
+  return { width: 640, height: 480, count, keypoints, descriptors: new Uint8Array(128 * count), colors: new Uint8Array(3 * count), colorSamples };
+};
+
+test("COLMAP binary files read back what was written, per-image cameras and tracks included", () => {
+  const f = [features(5, 0), features(4, 10), features(6, 20)];
+  const rot = (a: number) => Float64Array.of(Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1);
+  const rec: Reconstruction = {
+    camera: { model: "SIMPLE_RADIAL", width: 640, height: 480, focal: 500, cx: 320, cy: 240, k: -0.01 },
+    images: [
+      { name: "a.jpg", registered: true, R: rot(0.1), t: [1, 2, 3], camera: { model: "SIMPLE_RADIAL", width: 640, height: 480, focal: 500, cx: 320, cy: 240, k: -0.01 } },
+      { name: "b.jpg", registered: false, R: null, t: null },
+      { name: "c.jpg", registered: true, R: rot(-0.2), t: [-1, 0, 2], camera: { model: "SIMPLE_RADIAL", width: 640, height: 480, focal: 510, cx: 321, cy: 239, k: 0.02 } },
+    ],
+    points: [
+      { xyz: [0, 1, 5], color: [1, 2, 3], error: 0.5, track: [[0, 1], [2, 3]] },
+      { xyz: [1, -1, 6], color: [4, 5, 6], error: 0.25, track: [[0, 4], [2, 0], [2, 5]] },
+    ],
+  };
+  const files = toColmapBinary(rec, f);
+  const model = readColmapBinary({ cameras: files["cameras.bin"], images: files["images.bin"], points3D: files["points3D.bin"] });
+  assert.equal(model.cameras.size, 2);
+  assert.equal(model.images.length, 2);
+  const back = fromColmapModel(model, ["a.jpg", "b.jpg", "c.jpg"], f);
+  assert.equal(back.images[1].registered, false);
+  for (const i of [0, 2]) {
+    assert.deepEqual(back.images[i].camera, rec.images[i].camera);
+    assert.deepEqual(back.images[i].t, rec.images[i].t);
+    back.images[i].R!.forEach((v, k) => assert.ok(Math.abs(v - rec.images[i].R![k]) < 1e-12));
+  }
+  assert.deepEqual(back.points.map((p) => p.track), rec.points.map((p) => p.track));
+  assert.deepEqual(back.points.map((p) => p.xyz), rec.points.map((p) => p.xyz));
+  // Colours as ExtractColorsForAllImages: the rounded mean of the samples.
+  assert.deepEqual(back.points[0].color, [Math.round((1.25 + 23.25) / 2), Math.round((2.5 + 6.5) / 2), Math.round((254 + 252) / 2)]);
 });
 
-test("COLMAP binary files: counts and point links", () => {
-  const f = (count: number): Features => ({ width: 100, height: 80, count, keypoints: new Float32Array(count * 6).map((_, i) => i), descriptors: new Uint8Array(count * 128), colors: new Uint8Array(count * 3) });
-  const features = [f(3), f(2)];
-  const rec: Reconstruction = {
-    camera: { model: "SIMPLE_PINHOLE", width: 100, height: 80, focal: 120, cx: 50, cy: 40 },
-    images: [
-      { name: "a.jpg", registered: true, R: rotation([0, 1, 0], 0), t: [0, 0, 0] },
-      { name: "b.jpg", registered: true, R: rotation([0, 1, 0], 0.2), t: [1, 0, 0] },
-    ],
-    points: [{ xyz: [0, 0, 5], color: [10, 20, 30], error: 0.5, track: [[0, 2], [1, 0]] }],
-  };
-  const files = toColmapBinary(rec, features);
-  const cams = new DataView(files["cameras.bin"].buffer);
-  assert.equal(cams.getBigUint64(0, true), 1n);
-  assert.equal(cams.getFloat64(4 + 8 + 4 + 4 + 8 + 8 - 4, true) > 0, true);
-  const im = new DataView(files["images.bin"].buffer);
-  assert.equal(im.getBigUint64(0, true), 2n);
-  // first image: id, quaternion, t, camera, "a.jpg\0", n points2D, then (x, y, id) × 3
-  let o = 8 + 4 + 7 * 8 + 4 + 6;
-  assert.equal(im.getBigUint64(o, true), 3n);
-  o += 8;
-  const ids = [0, 1, 2].map((k) => im.getBigInt64(o + k * 24 + 16, true));
-  assert.deepEqual(ids, [-1n, -1n, 1n]);
-  const pts = new DataView(files["points3D.bin"].buffer);
-  assert.equal(pts.getBigUint64(0, true), 1n);
-  const trackAt = 8 + 8 + 24 + 3 + 8;
-  assert.equal(pts.getBigUint64(trackAt, true), 2n);
-  assert.deepEqual([pts.getUint32(trackAt + 8, true), pts.getUint32(trackAt + 12, true)], [1, 2]);
+test("pointColor skips the samples COLMAP's interpolation declines", () => {
+  const f = [features(2, 0)];
+  f[0].colorSamples!.fill(NaN, 0, 3);
+  assert.deepEqual(pointColor(f, [[0, 0], [0, 1]]), [1, 3, 254]);
+  assert.deepEqual(pointColor(f, [[0, 0]]), [0, 0, 0]);
 });

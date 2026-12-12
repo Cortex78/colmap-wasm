@@ -90,13 +90,33 @@ async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, 
     if (mask && (x < 0 || y < 0 || x >= W || y >= H || mask[(y * W + x) * 4] === 0)) continue;
     keep.push(i);
   }
-  const out = { keypoints: new Float32Array(keep.length * 6), descriptors: new Uint8Array(keep.length * 128), colors: new Uint8Array(keep.length * 3) };
+  const out = {
+    keypoints: new Float32Array(keep.length * 6),
+    descriptors: new Uint8Array(keep.length * 128),
+    colors: new Uint8Array(keep.length * 3),
+    colorSamples: new Float32Array(keep.length * 3),
+  };
+  const px = full.data;
   keep.forEach((i, k) => {
     out.keypoints.set(kp.subarray(6 * i, 6 * i + 6), 6 * k);
     out.descriptors.set(desc.subarray(128 * i, 128 * i + 128), 128 * k);
     const x = Math.min(W - 1, Math.max(0, Math.floor(kp[6 * i]))), y = Math.min(H - 1, Math.max(0, Math.floor(kp[6 * i + 1])));
     const p = (y * W + x) * 4;
-    out.colors.set([full.data[p], full.data[p + 1], full.data[p + 2]], 3 * k);
+    out.colors.set([px[p], px[p + 1], px[p + 2]], 3 * k);
+    // As Reconstruction::ExtractColorsForAllImages samples it (Bitmap::InterpolateBilinear at
+    // (x - 0.5, y - 0.5), FreeImage's bottom-up rows: valid for 0 <= x' < W - 1, 0 < y' <= H - 1).
+    const xs = kp[6 * i] - 0.5, ys = kp[6 * i + 1] - 0.5;
+    const iy = H - 1 - ys, x0 = Math.floor(xs), b0 = Math.floor(iy);
+    if (x0 < 0 || x0 + 1 >= W || b0 < 0 || b0 + 1 >= H) {
+      out.colorSamples.fill(NaN, 3 * k, 3 * k + 3);
+      return;
+    }
+    const dx = xs - x0, dy = iy - b0, r0 = H - 1 - b0, r1 = r0 - 1;  // bottom-up rows b0, b0 + 1
+    for (let c = 0; c < 3; c++) {
+      const v0 = (1 - dx) * px[(r0 * W + x0) * 4 + c] + dx * px[(r0 * W + x0 + 1) * 4 + c];
+      const v1 = (1 - dx) * px[(r1 * W + x0) * 4 + c] + dx * px[(r1 * W + x0 + 1) * 4 + c];
+      out.colorSamples[3 * k + c] = Math.fround((1 - dy) * v0 + dy * v1);
+    }
   });
   return { kind: "features", id, width: W, height: H, count: keep.length, ...out };
 }
@@ -153,6 +173,10 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
       poses: m.HEAPF64.slice(at(m._cw_res_poses()) / 8, at(m._cw_res_poses()) / 8 + 13 * req.names.length),
       points: m.HEAPF64.slice(at(m._cw_res_points()) / 8, at(m._cw_res_points()) / 8 + 4 * nPts),
       tracks: m.HEAP32.slice(at(m._cw_res_tracks()) / 4, at(m._cw_res_tracks()) / 4 + m._cw_res_tracks_size()),
+      // Option 12 (verification only): the database as `colmap exhaustive_matcher` leaves it.
+      ...((req.options?.[12] ?? 0) > 0
+        ? { database: m.HEAPU8.slice(at(m._cw_map_db()), at(m._cw_map_db()) + Number(m._cw_map_db_size())) }
+        : {}),
     };
   } finally {
     m._cw_map_end();
@@ -222,10 +246,10 @@ async function handle(module: Promise<ColmapModule>, ev: MessageEvent<WorkerRequ
     const req = ev.data;
     if (req.kind === "extract") {
       const r = await extract(m, req.data, req.mask, req.id);
-      post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer]);
+      post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer, ...(r.colorSamples ? [r.colorSamples.buffer] : [])]);
     } else {
       const r = await map(m, req);
-      post(r, [r.camera.buffer, r.intrinsics.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);
+      post(r, [r.camera.buffer, r.intrinsics.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer, ...(r.database ? [r.database.buffer] : [])]);
     }
   } catch (e) {
     post({ kind: "error", text: describe(e) });

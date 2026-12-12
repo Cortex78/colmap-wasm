@@ -1,0 +1,77 @@
+diff --git a/src/colmap/util/threading.cc b/src/colmap/util/threading.cc
+index 6ac616a..889efc7 100644
+--- a/src/colmap/util/threading.cc
++++ b/src/colmap/util/threading.cc
+@@ -183,7 +183,11 @@ void Thread::RunFunc() {
+ 
+ ThreadPool::ThreadPool(const int num_threads)
+     : stopped_(false), num_active_workers_(0) {
++#ifdef COLMAP_INLINE_THREAD_POOL
++  const int num_effective_threads = 0;
++#else
+   const int num_effective_threads = GetEffectiveNumThreads(num_threads);
++#endif
+   for (int index = 0; index < num_effective_threads; ++index) {
+     std::function<void(void)> worker =
+         std::bind(&ThreadPool::WorkerFunc, this, index);
+@@ -260,11 +264,18 @@ std::thread::id ThreadPool::GetThreadId() const {
+ }
+ 
+ int ThreadPool::GetThreadIndex() {
++#ifdef COLMAP_INLINE_THREAD_POOL
++  return 0;
++#endif
+   std::unique_lock<std::mutex> lock(mutex_);
+   return thread_id_to_index_.at(GetThreadId());
+ }
+ 
+ int GetEffectiveNumThreads(const int num_threads) {
++#ifdef COLMAP_INLINE_THREAD_POOL
++  // No threads to run on: Ceres would try to start them.
++  return 1;
++#endif
+   int num_effective_threads = num_threads;
+   if (num_threads <= 0) {
+     num_effective_threads = std::thread::hardware_concurrency();
+diff --git a/src/colmap/util/threading.h b/src/colmap/util/threading.h
+index 0b7ef6f..6552f46 100644
+--- a/src/colmap/util/threading.h
++++ b/src/colmap/util/threading.h
+@@ -189,6 +189,11 @@ class Thread {
+ //    }
+ //    thread_pool.Wait();
+ //
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++// WebAssembly without threads: the pool runs each task when it is added.
++#define COLMAP_INLINE_THREAD_POOL
++#endif
++
+ class ThreadPool {
+  public:
+   static const int kMaxNumThreads = -1;
+@@ -321,7 +326,12 @@ int GetEffectiveNumThreads(int num_threads);
+ // Implementation
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+-size_t ThreadPool::NumThreads() const { return workers_.size(); }
++size_t ThreadPool::NumThreads() const {
++#ifdef COLMAP_INLINE_THREAD_POOL
++  return 1;
++#endif
++  return workers_.size();
++}
+ 
+ template <class func_t, class... args_t>
+ auto ThreadPool::AddTask(func_t&& f, args_t&&... args)
+@@ -333,6 +343,11 @@ auto ThreadPool::AddTask(func_t&& f, args_t&&... args)
+ 
+   std::future<return_t> result = task->get_future();
+ 
++#ifdef COLMAP_INLINE_THREAD_POOL
++  (*task)();
++  return result;
++#endif
++
+   {
+     std::unique_lock<std::mutex> lock(mutex_);
+     if (stopped_) {

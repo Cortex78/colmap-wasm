@@ -10,7 +10,7 @@
 // mapper on a larger scene (cameras on a ring looking out at a cylinder of points)
 // for each build, thread count and positioning solver, with Ceres' time split.
 
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { positioningCost, readProblem, solvePositioningCpu, writeSolution } from "../src/positioning.ts";
 import { readBundleProblem, solveBundleCpu, writeBundleSolution } from "../src/bundle-adjustment.ts";
 import { dirname, join } from "node:path";
@@ -382,6 +382,75 @@ for (const [label, file] of builds) {
     }
   }
 }
+// GLOMAP 1.2.0 (GLOMAP=1 builds): the verified database of the COLMAP build of the same width,
+// with a SIMPLE_RADIAL camera per image as feature_extractor makes them, through `glomap mapper`.
+const glomaps = (existsSync(join(root, "wasm-test")) ? readdirSync(join(root, "wasm-test")) : [])
+  .filter((f) => /^glomap.*-node\.mjs$/.test(f))
+  .map((g) => [g.replace("-node.mjs", ""), g, g.replace(/^glomap/, "colmap")])
+  .filter(([, , c]) => existsSync(join(root, "wasm-test", c)));
+for (const [label, gfile, cfile] of glomaps) {
+  console.log(`--- ${label} (${gfile})`);
+  const { default: createColmap } = await import(pathToFileURL(join(root, "wasm-test", cfile)).href);
+  const { default: createGlomap } = await import(pathToFileURL(join(root, "wasm-test", gfile)).href);
+  const glog = [];
+  const m = await createColmap({ print: () => {}, printErr: () => {} });
+  const g = await createGlomap({ print: (l) => glog.push(l), printErr: (l) => glog.push(l) });
+  const s = scene(rng(7));
+  // Verification only, then the database's bytes.
+  if (m._cw_map_begin(s.W, s.H) < 0) throw new Error("cw_map_begin");
+  m._cw_map_option(11, 1);  // a SIMPLE_RADIAL camera per image
+  m._cw_map_option(12, 1);  // stop after verification
+  s.obs.forEach(({ kp }, i) => {
+    const name = at(m.stringToNewUTF8(`${i}.png`)), p = at(m._malloc(kp.byteLength));
+    m.HEAPF32.set(kp, p / 4);
+    m._cw_map_image(name, p, kp.length / 6);
+    m._free(p); m._free(name);
+  });
+  for (const { a, b, ab } of s.matches) {
+    const p = at(m._malloc(ab.byteLength));
+    m.HEAPU32.set(ab, p / 4);
+    m._cw_map_matches(a, b, p, ab.length / 2);
+    m._free(p);
+  }
+  await m._cw_map_run(0);
+  const db = m.HEAPU8.slice(at(m._cw_map_db()), at(m._cw_map_db()) + m._cw_map_db_size());
+  m._cw_map_end();
+  ok(db.length > 1000 && new TextDecoder().decode(db.subarray(0, 15)) === "SQLite format 3", `verification only: database of ${db.length} bytes`);
+  const dp = at(g._malloc(db.length));
+  g.HEAPU8.set(db, dp);
+  const t = performance.now();
+  const registered = await g._gl_run(dp, db.length);
+  g._free(dp);
+  if (registered < 0) console.log(glog.slice(-20).join("\n"));
+  const file = (i) => g.HEAPU8.slice(at(g._gl_res_file(i)), at(g._gl_res_file(i)) + g._gl_res_file_size(i));
+  const [cams, imgs, pts] = [0, 1, 2].map(file);
+  // images.bin: id, qvec (w, x, y, z), tvec, camera id, name, points2D.
+  const dv = new DataView(imgs.buffer), n = Number(dv.getBigUint64(0, true)), est = new Map();
+  for (let k = 0, o = 8; k < n; k++) {
+    const q = [0, 1, 2, 3].map((i) => dv.getFloat64(o + 4 + 8 * i, true)), tv = [0, 1, 2].map((i) => dv.getFloat64(o + 36 + 8 * i, true));
+    o += 64; let e = o; while (imgs[e] !== 0) e++;
+    const name = new TextDecoder().decode(imgs.subarray(o, e)); o = e + 1;
+    o += 8 + 24 * Number(dv.getBigUint64(o, true));
+    const [w, x, y, z] = q;
+    const R = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]];
+    est.set(Number(name.split(".")[0]), { R, C: mv([0, 1, 2].map((c) => R.map((r) => r[c])), tv).map((v) => -v) });
+  }
+  const rot = [], ratio = [];
+  for (let i = 0; i < s.cams.length; i++) for (let j = i + 1; j < s.cams.length; j++) {
+    const a = est.get(i), b = est.get(j);
+    if (!a || !b) continue;
+    const rel = (A, B) => A.map((ra) => B.map((rb) => dot(ra, rb)));
+    const E = rel(b.R, a.R), G = rel(s.cams[j].R, s.cams[i].R), D = E.map((r) => G.map((gg) => dot(r, gg)));
+    rot.push((Math.acos(Math.min(1, Math.max(-1, (D[0][0] + D[1][1] + D[2][2] - 1) / 2))) * 180) / Math.PI);
+    ratio.push(Math.hypot(...sub(a.C, b.C)) / Math.hypot(...sub(s.cams[i].C, s.cams[j].C)));
+  }
+  const r0 = median(ratio), scaleErr = median(ratio.map((v) => Math.abs(v / r0 - 1)));
+  const npts = Number(new DataView(pts.buffer).getBigUint64(0, true)), ncams = Number(new DataView(cams.buffer).getBigUint64(0, true));
+  ok(registered === s.cams.length && est.size === s.cams.length && median(rot) < 0.5 && scaleErr < 0.01 && npts > 1000 && ncams === s.cams.length,
+    `glomap mapper: ${registered} of ${s.cams.length} registered, ${ncams} cameras, ${npts} points, rotation median ${median(rot).toFixed(3)} deg, distance ${(100 * scaleErr).toFixed(3)} %, ${((performance.now() - t) / 1000).toFixed(1)} s`);
+  g._gl_end();
+}
+
 if (failures) {
   console.error(`${failures} check(s) failed`);
   process.exit(1);

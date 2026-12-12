@@ -159,7 +159,7 @@ Both solvers take the steps of Ceres 2.2's Levenberg-Marquardt with `SPARSE_SCHU
 | Scene, Chrome, one thread | Observations | Positioning stage, GPU | Before (CPU centre solve) | Ceres in the same wasm |
 |---|---|---|---|---|
 | Mip-NeRF 360 Garden, 185 photos | 1,063,665 | 5.8 s | 30.1 s | 642 s (iterative Schur) |
-| Mip-NeRF 360 Kitchen, 279 photos | 2,494,534 | KITCHEN_GP | 56.7 s | 912 to 1,002 s (sparse Schur) |
+| Mip-NeRF 360 Kitchen, 279 photos | 2,494,534 | 11.8 s | 56.7 s | 912 to 1,002 s (sparse Schur) |
 | Tanks and Temples Truck, 63 photos (published demo) | 55,487 | 1.5 s | 8.6 s | |
 
-The poses and points are those of every earlier run of each scene (Garden 185 poses, rotation error median 0.045°, 147,563 points; Kitchen KITCHEN_POSES).
+The poses and points are those of every earlier run of each scene (Garden 185 poses, rotation error median 0.045°, 147,563 points; Kitchen 279 of 279, rotation median 0.114°, max 0.20°, position median 0.157 %, max 0.40 %, 288,378 points).

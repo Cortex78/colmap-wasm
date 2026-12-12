@@ -49,10 +49,11 @@ const env = { ...process.env, COLMAP_WASM_DIR: work, PYTHON: python(), BOOST_INC
 run("bash", [join(here, "fetch.sh")], { env });
 run("bash", [join(here, "build.sh")], { env });
 mkdirSync(out, { recursive: true });
-// Variants: WASM64=1 (Memory64), SIMD=1, THREADS=1, named as native/build.sh tags its
-// build tree: colmap{64}{-simd}{-mt}.{mjs,wasm}.
+// Variants: WASM64=1 (Memory64), SIMD=1 or 2, THREADS=1, named as native/build.sh tags its
+// build tree: colmap{64}{-simd|-sse}{-mt}.{mjs,wasm}.
 const flag = (k) => process.env[k] === "1";
-const tag = (flag("WASM64") ? "64" : "") + (flag("SIMD") ? "-simd" : "") + (flag("THREADS") ? "-mt" : "");
+const simd = { 1: "-simd", 2: "-sse" }[process.env.SIMD] ?? "";
+const tag = (flag("WASM64") ? "64" : "") + simd + (flag("THREADS") ? "-mt" : "");
 const built = join(work, `build${tag}`, "colmap");
 const name = `colmap${tag}`;
 // The glue loads its .wasm (and, with threads, starts its workers from itself) by name.

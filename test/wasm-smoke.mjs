@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const builds = [
-  ["wasm32", "colmap-node.mjs"], ["wasm64", "colmap64-node.mjs"], ["wasm32 simd", "colmap-simd-node.mjs"],
+  ["wasm32", "colmap-node.mjs"], ["wasm64", "colmap64-node.mjs"], ["wasm32 simd", "colmap-simd-node.mjs"], ["wasm32 sse", "colmap-sse-node.mjs"],
   ["wasm32 simd threads", "colmap-simd-mt-node.mjs"], ["wasm64 simd threads", "colmap64-simd-mt-node.mjs"],
 ].filter(([, f]) => existsSync(join(root, "wasm-test", f)));
 if (!builds.length) throw new Error("no build in wasm-test/: run npm run build:wasm first");

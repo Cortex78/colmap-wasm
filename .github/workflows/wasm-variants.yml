@@ -12,6 +12,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: wasm-builds-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,6 +27,7 @@ jobs:
           - { name: wasm32, env: "" }
           - { name: wasm64, env: "WASM64=1" }
           - { name: simd, env: "SIMD=1" }
+          - { name: sse, env: "SIMD=2" }
           - { name: simd-mt, env: "SIMD=1 THREADS=1" }
           - { name: 64-simd-mt, env: "WASM64=1 SIMD=1 THREADS=1" }
     steps:
@@ -81,7 +86,7 @@ jobs:
 
       # The module types are the same for every variant; a variant that failed still type-checks.
       - run: |
-          for v in colmap colmap64 colmap-simd colmap-simd-mt colmap64-simd-mt; do
+          for v in colmap colmap64 colmap-simd colmap-sse colmap-simd-mt colmap64-simd-mt; do
             [ -f wasm/$v.d.mts ] || cp wasm/colmap.d.mts wasm/$v.d.mts
           done
           ls -la wasm

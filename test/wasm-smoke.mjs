@@ -12,6 +12,7 @@
 
 import { existsSync } from "node:fs";
 import { positioningCost, readProblem, solvePositioningCpu, writeSolution } from "../src/positioning.ts";
+import { readBundleProblem, solveBundleCpu, writeBundleSolution } from "../src/bundle-adjustment.ts";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -194,12 +195,20 @@ for (const [label, file] of builds) {
     pairCalls++; pairTasks += n;
     return true;
   };
-  // Bundle adjustment offered to JavaScript (any build): the probe reads each problem's sizes and declines.
-  let baProblems = [];
+  // Bundle adjustment offered to JavaScript (any build), by baMode: "probe" reads each problem's
+  // sizes and declines; "shadow" also solves a copy with the double-precision reference and
+  // declines (Ceres' result continues); "cpu" solves it with the reference.
+  let baProblems = [], baMode = "probe";
   const baSolverSync = (desc) => {
     const d = m.HEAPF64.slice(Number(desc) / 8, Number(desc) / 8 + 36);
-    baProblems.push({ frames: d[0], cameras: d[1], points: d[2], obs: d[3], loss: d[5], iterations: d[7] });
-    return false;
+    const entry = { frames: d[0], cameras: d[1], points: d[2], obs: d[3], loss: d[5], iterations: d[7] };
+    baProblems.push(entry);
+    if (baMode === "probe") return false;
+    const p = readBundleProblem(m, Number(desc));
+    entry.summary = solveBundleCpu(p);
+    if (baMode === "shadow") return false;
+    writeBundleSolution(m, Number(desc), p, entry.summary);
+    return true;
   };
   // Ceres prints its per-iteration progress (verbose) to stdout.
   m = await createModule({ print: (s) => log.push(s), printErr: (s) => log.push(s), positioningSolver, pairSolver, baSolverSync });
@@ -244,8 +253,39 @@ for (const [label, file] of builds) {
     baProblems = [];
     const probed = await map(m, s, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     const sizes = baProblems.map((p) => `${p.frames}/${p.points}/${p.obs}`).join(", ");
-    ok(baProblems.length >= 2 && probed.poses.every((v, i) => v === base.poses[i]) && probed.points === base.points,
-      `bundle adjustment offered and declined: ${baProblems.length} problems (frames/points/observations ${sizes}), the same poses`);
+    // Threaded Ceres sums in a varying order: the same poses to rounding there, bit for bit elsewhere.
+    const threaded = label.includes("threads");
+    const same = threaded
+      ? probed.registered === base.registered && Math.abs(probed.rot - base.rot) < 0.01 && Math.abs(probed.scale - base.scale) < 1e-3
+      : probed.poses.every((v, i) => v === base.poses[i]) && probed.points === base.points;
+    ok(baProblems.length >= 2 && same,
+      `bundle adjustment offered and declined: ${baProblems.length} problems (frames/points/observations ${sizes}), the same poses${threaded ? " (to rounding)" : ""}`);
+    // Each problem solved in JavaScript beside Ceres (which continues): Ceres' brief reports
+    // (verbose) against the reference's summaries.
+    log = []; baProblems = []; baMode = "shadow";
+    await map(m, s, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const reports = [];
+    for (let i = 0; i < log.length; i++) if (/Bundle adjustment report/.test(log[i])) {
+      const block = log.slice(i, i + 12).join("\n");
+      const num = (what) => Number((block.match(new RegExp(`${what} : ([-+0-9.e]+)`)) ?? [])[1]);
+      reports.push({ residuals: num("Residuals"), iterations: num("Iterations"), initial: num("Initial cost"), final: num("Final cost"), termination: (block.match(/Termination : (\w+)/) ?? [])[1] });
+    }
+    const rows = baProblems.map((b, i) => {
+      const c = reports[i] ?? {}, js = b.summary;
+      const rms = (v) => Math.sqrt(v / js.residuals);
+      return { c, js, init: rms(js.initialCost), fin: rms(js.finalCost) };
+    });
+    console.log(`bundle adjustment, Ceres | JavaScript reference:\n  ${rows.map(({ c, js, init, fin }) =>
+      `${c.residuals} residuals: initial ${c.initial} | ${init.toPrecision(6)}, final ${c.final} | ${fin.toPrecision(6)}, iterations ${c.iterations} | ${js.iterations + 1}, ${c.termination} | ${js.message}`).join("\n  ")}`);
+    const agree = rows.length > 0 && rows.length === reports.length && rows.every(({ c, js, init, fin }) =>
+      c.residuals === js.residuals && Math.abs(init / c.initial - 1) < 1e-5 && Math.abs(fin / c.final - 1) < 1e-4);
+    ok(agree, `bundle adjustment: ${rows.length} problems solved in JavaScript, the costs of Ceres' reports (${reports.length} reports)`);
+    // The reference's solutions used: poses as accurate as Ceres'.
+    baMode = "cpu";
+    const solved = await map(m, s, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    ok(solved.registered === base.registered && solved.rot < 2 * base.rot + 0.01 && solved.scale < 2 * base.scale + 1e-4,
+      `bundle adjustment in JavaScript: ${solved.registered} cameras, rot ${solved.rot.toFixed(4)} deg (Ceres ${base.rot.toFixed(4)}), distance ${(100 * solved.scale).toFixed(4)} % (Ceres ${(100 * base.scale).toFixed(4)} %), ${solved.points} points (Ceres ${base.points})`);
+    baMode = "probe";
   }
 
   if (label.includes("jspi")) {

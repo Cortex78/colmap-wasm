@@ -7,7 +7,7 @@
 // compiler neither reassociates nor contracts float operations; checkFloatPairs() measures that
 // on the device, and createCentreSolver() refuses a device where neither product form is exact.
 
-const DF = /* wgsl */ `
+export const DF = /* wgsl */ `
 // Product form: 0 = fma (exact if fused), 1 = Dekker splitting (exact if not contracted).
 override PROD: u32 = 0u;
 
@@ -208,7 +208,7 @@ fn solve(@builtin(local_invocation_index) li: u32) {
 
 // Quad-float (four f32 components, about 96 bits): addition of one f32 as in the QD library
 // (Hida, Li and Bailey), cascaded two-sums then renormalisation.
-const QF = /* wgsl */ `
+export const QF = /* wgsl */ `
 fn qs(a: f32, b: f32) -> vec2<f32> { let s = a + b; return vec2<f32>(s, b - (s - a)); }
 fn qfRenorm(c0i: f32, c1i: f32, c2i: f32, c3i: f32, c4i: f32) -> vec4<f32> {
   var c0 = c0i; var c1 = c1i; var c2 = c2i; var c3 = c3i; var c4 = c4i;

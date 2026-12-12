@@ -5,7 +5,7 @@
 import { exhaustivePairs } from "./pairs.ts";
 import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
-import type { Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
+import type { Camera, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
 
 /** Builds of COLMAP (see native/build.sh): 64 = Memory64, simd = 128-bit SIMD, mt = pthreads. */
 export type Variant = "" | "64" | "-simd" | "-simd-mt" | "64-simd-mt" | "-jspi" | "64-jspi";
@@ -159,6 +159,18 @@ export interface MapOptions {
   positioningOrdering?: boolean;
   /** Ceres full reports (time per solver stage) and COLMAP's detailed log. */
   verbose?: boolean;
+  /**
+   * Cameras: one SIMPLE_PINHOLE shared by all images (default), a SIMPLE_RADIAL camera per image
+   * (as `colmap feature_extractor` makes them without EXIF), one SIMPLE_RADIAL shared, or a
+   * SIMPLE_PINHOLE per image.
+   */
+  cameraModel?: "simple_pinhole" | "simple_radial_per_image" | "simple_radial" | "simple_pinhole_per_image";
+  /**
+   * `-jspi` builds: bundle adjustment outside Ceres, on WebGPU in double-float ("gpu"), with the
+   * double-precision reference on the CPU ("cpu", slow), or on WebGPU with each problem also solved
+   * on the CPU and compared ("check"). A problem the GPU solver does not take goes to Ceres.
+   */
+  bundleAdjustment?: "gpu" | "cpu" | "check";
   /** `-jspi` builds: offer global positioning to the worker's external solver (see worker-jspi.ts). */
   externalPositioning?: boolean;
   /**
@@ -212,6 +224,8 @@ export async function reconstruct(
     options.positioningOrdering ? 1 : 0, options.verbose ? 1 : 0, options.threads, solver,
     options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
     variant.endsWith("-jspi") ? pairWorkerCount(options.pairWorkers) : 0,
+    variant.endsWith("-jspi") && options.bundleAdjustment ? 1 + ["gpu", "cpu", "check"].indexOf(options.bundleAdjustment) : 0,
+    ["simple_pinhole", "simple_radial_per_image", "simple_radial", "simple_pinhole_per_image"].indexOf(options.cameraModel ?? "simple_pinhole"),
   ].map((v) => v ?? 0);
   let r: MapMessage;
   try {
@@ -224,10 +238,16 @@ export async function reconstruct(
   } finally {
     w.terminate();
   }
+  const radial = options.cameraModel === "simple_radial_per_image" || options.cameraModel === "simple_radial";
+  const perImage = options.cameraModel === "simple_radial_per_image" || options.cameraModel === "simple_pinhole_per_image";
+  const cameraOf = (i: number): Camera => {
+    const q = r.intrinsics.subarray(4 * i, 4 * i + 4);
+    return { model: radial ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE", width, height, focal: q[0], cx: q[1], cy: q[2], ...(radial ? { k: q[3] } : {}) };
+  };
   const images = names.map((name, i) => {
     const p = r.poses.subarray(13 * i, 13 * i + 13);
     return p[0]
-      ? { name, registered: true, R: Float64Array.from(p.subarray(1, 10)), t: [p[10], p[11], p[12]] as [number, number, number] }
+      ? { name, registered: true, R: Float64Array.from(p.subarray(1, 10)), t: [p[10], p[11], p[12]] as [number, number, number], ...(perImage ? { camera: cameraOf(i) } : {}) }
       : { name, registered: false, R: null, t: null };
   });
   const points: Reconstruction["points"] = [];
@@ -239,8 +259,9 @@ export async function reconstruct(
     const c = features[i0].colors.subarray(3 * k0, 3 * k0 + 3);
     points.push({ xyz: [r.points[4 * j], r.points[4 * j + 1], r.points[4 * j + 2]], color: [c[0], c[1], c[2]], error: r.points[4 * j + 3], track });
   }
-  const [focal, cx, cy] = r.camera;
-  return { camera: { model: "SIMPLE_PINHOLE", width, height, focal, cx, cy }, images, points };
+  const first = images.findIndex((im) => im.registered);
+  const camera: Camera = first >= 0 ? cameraOf(first) : { model: radial ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE", width, height, focal: r.camera[0], cx: r.camera[1], cy: r.camera[2] };
+  return { camera, images, points };
 }
 
 export interface EstimateOptions extends Omit<MapOptions, "onLog" | "signal"> {
@@ -289,10 +310,10 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers } = options;
+  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment } = options;
   const reconstruction = await reconstruct(names, features, matches, {
     seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
-    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, onLog: options.onLog, signal,
+    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, pairWorkers, cameraModel, bundleAdjustment, onLog: options.onLog, signal,
   });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };

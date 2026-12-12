@@ -105,6 +105,8 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
   forwardLogs = true;
   check(m, m._cw_map_begin(req.width, req.height));
   try {
+    // Options before the images: the camera model (11) applies as they are added.
+    (req.options ?? []).forEach((v, key) => check(m, m._cw_map_option(key, v)));
     req.names.forEach((name, i) => {
       const kp = req.keypoints[i];
       const namePtr = at(m.stringToNewUTF8(name));
@@ -134,8 +136,9 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
         m._free(ptr);
       }
     }
-    (req.options ?? []).forEach((v, key) => check(m, m._cw_map_option(key, v)));
     positioningMode = req.options?.[8] ?? 0;
+    bundleMode = req.options?.[10] ?? 0;
+    if (bundleMode > 0) warmBundle?.();
     if (positioningMode > 0) warmPositioning?.();
     if ((req.options?.[9] ?? 0) > 0) warmPairs?.(req.options![9]);
     // A Promise in the JSPI builds, which can wait on an external positioning solver.
@@ -146,6 +149,7 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
       kind: "model",
       registered,
       camera: m.HEAPF64.slice(at(m._cw_res_camera()) / 8, at(m._cw_res_camera()) / 8 + 3),
+      intrinsics: m.HEAPF64.slice(at(m._cw_res_intrinsics()) / 8, at(m._cw_res_intrinsics()) / 8 + 4 * req.names.length),
       poses: m.HEAPF64.slice(at(m._cw_res_poses()) / 8, at(m._cw_res_poses()) / 8 + 13 * req.names.length),
       points: m.HEAPF64.slice(at(m._cw_res_points()) / 8, at(m._cw_res_points()) / 8 + 4 * nPts),
       tracks: m.HEAP32.slice(at(m._cw_res_tracks()) / 4, at(m._cw_res_tracks()) / 4 + m._cw_res_tracks_size()),
@@ -164,8 +168,13 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
 export type PositioningSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void, mode: number) => Promise<boolean>;
 
 let positioningMode = 0;
+let bundleMode = 0;
+let warmBundle: (() => void) | undefined;
 let warmPositioning: (() => void) | undefined;
 let warmPairs: ((workers: number) => void) | undefined;
+
+/** Solves the bundle adjustment problem at a descriptor address (native/entry/web.cc); false declines. `mode` as option 10. */
+export type BundleSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void, mode: number) => Promise<boolean>;
 
 /** Estimates the two-view geometries of the pairs at a descriptor address (native/entry/web.cc); false declines. */
 export type PairSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void) => Promise<boolean>;
@@ -178,15 +187,21 @@ export type PairSolver = (m: ColmapModule, descriptor: number, log: (line: strin
 export function serve(
   createModule: CreateModule, positioningSolver?: PositioningSolver, warm?: () => void,
   pairs?: { solve: PairSolver; warm: (workers: number) => void },
+  bundle?: { solve: BundleSolver; warm: () => void },
 ) {
   warmPositioning = warm;
   warmPairs = pairs?.warm;
+  warmBundle = bundle?.warm;
   let instance: ColmapModule | null = null;
   const module: Promise<ColmapModule> = createModule({
     positioningSolver:
       positioningSolver &&
       (async (descriptor: number) =>
         instance ? positioningSolver(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text }), positioningMode) : false),
+    baSolver:
+      bundle &&
+      (async (descriptor: number) =>
+        instance ? bundle.solve(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text }), bundleMode) : false),
     pairSolver:
       pairs &&
       (async (descriptor: number) =>
@@ -210,7 +225,7 @@ async function handle(module: Promise<ColmapModule>, ev: MessageEvent<WorkerRequ
       post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer]);
     } else {
       const r = await map(m, req);
-      post(r, [r.camera.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);
+      post(r, [r.camera.buffer, r.intrinsics.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);
     }
   } catch (e) {
     post({ kind: "error", text: describe(e) });

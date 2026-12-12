@@ -2,7 +2,7 @@
 // written by `colmap model_converter --output_type BIN`. Every keypoint
 // becomes a POINTS2D entry, linked to its 3D point or −1.
 
-import type { Features, Reconstruction } from "./types.ts";
+import type { Camera, Features, Reconstruction } from "./types.ts";
 
 class Writer {
   private buf = new Uint8Array(1 << 16);
@@ -81,17 +81,27 @@ export function quaternion(R: ArrayLike<number>): [number, number, number, numbe
   return q.map((v) => v / n) as [number, number, number, number];
 }
 
-/** The reconstruction as COLMAP binary files (`features`: those it was built from). */
+/**
+ * The reconstruction as COLMAP binary files (`features`: those it was built from): one camera,
+ * or with a camera per image, camera i + 1 for image i (registered images only).
+ */
 export function toColmapBinary(rec: Reconstruction, features: Features[]): Record<"cameras.bin" | "images.bin" | "points3D.bin", Uint8Array> {
   const cams = new Writer();
-  cams.u64(1);
-  cams.u32(1);
-  cams.i32(0); // SIMPLE_PINHOLE
-  cams.u64(rec.camera.width);
-  cams.u64(rec.camera.height);
-  cams.f64(rec.camera.focal);
-  cams.f64(rec.camera.cx);
-  cams.f64(rec.camera.cy);
+  const perImage = rec.images.some((im) => im.registered && im.camera);
+  const list: [number, Camera][] = perImage
+    ? rec.images.flatMap((im, i) => (im.registered && im.camera ? [[i + 1, im.camera] as [number, Camera]] : []))
+    : [[1, rec.camera]];
+  cams.u64(list.length);
+  for (const [id, c] of list) {
+    cams.u32(id);
+    cams.i32(c.model === "SIMPLE_RADIAL" ? 2 : 0);
+    cams.u64(c.width);
+    cams.u64(c.height);
+    cams.f64(c.focal);
+    cams.f64(c.cx);
+    cams.f64(c.cy);
+    if (c.model === "SIMPLE_RADIAL") cams.f64(c.k ?? 0);
+  }
 
   // 3D point id (1-based) of each observed keypoint
   const pointOf = rec.images.map((_, i) => new Int32Array(features[i].count).fill(-1));
@@ -106,7 +116,7 @@ export function toColmapBinary(rec: Reconstruction, features: Features[]): Recor
     images.u32(i + 1);
     quaternion(im.R).forEach((v) => images.f64(v));
     im.t.forEach((v) => images.f64(v));
-    images.u32(1);
+    images.u32(perImage ? i + 1 : 1);
     images.str(im.name);
     const f = features[i];
     images.u64(f.count);

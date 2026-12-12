@@ -26,6 +26,8 @@ export interface MapMessage {
   registered: number;
   /** focal, cx, cy */
   camera: Float64Array;
+  /** Per input image: focal, cx, cy, radial distortion k (0 for SIMPLE_PINHOLE); zeros if unregistered. */
+  intrinsics: Float64Array;
   /** Per input image: registered (0/1), R (row-major, world → camera), t. */
   poses: Float64Array;
   /** Per point: x, y, z, mean reprojection error. */

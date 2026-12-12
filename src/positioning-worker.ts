@@ -6,8 +6,8 @@ import { preparePositioningGpu, solvePositioningGpu } from "./positioning-gpu.ts
 
 let device: Promise<GPUDevice | null> | null = null;
 
-/** One device per worker, with the adapter's largest buffer limits (the problem can take hundreds of MB). */
-function gpuDevice(): Promise<GPUDevice | null> {
+/** One device per worker (positioning and bundle adjustment), with the adapter's largest buffer limits (a problem can take hundreds of MB). */
+export function gpuDevice(): Promise<GPUDevice | null> {
   device ??= (async () => {
     const gpu = (navigator as Navigator & { gpu?: GPU }).gpu;
     const adapter = await gpu?.requestAdapter({ powerPreference: "high-performance" });

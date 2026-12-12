@@ -23,14 +23,15 @@ export interface PairMatches {
   ib: Uint32Array;
 }
 
-/** One SIMPLE_PINHOLE camera shared by all images. */
+/** A camera: SIMPLE_PINHOLE (k = 0) or SIMPLE_RADIAL (x = f u (1 + k (u^2 + v^2)) + cx, as COLMAP). */
 export interface Camera {
-  model: "SIMPLE_PINHOLE";
+  model: "SIMPLE_PINHOLE" | "SIMPLE_RADIAL";
   width: number;
   height: number;
   focal: number;
   cx: number;
   cy: number;
+  k?: number;
 }
 
 export interface ImagePose {
@@ -40,6 +41,8 @@ export interface ImagePose {
   R: Float64Array | null;
   /** World → camera translation (null if not registered). */
   t: [number, number, number] | null;
+  /** This image's own camera, when each image has one (`cameraModel` "simple_radial_per_image" or "simple_pinhole_per_image"). */
+  camera?: Camera;
 }
 
 export interface Point3D {
@@ -52,6 +55,7 @@ export interface Point3D {
 }
 
 export interface Reconstruction {
+  /** The shared camera, or with a camera per image, the first registered image's. */
   camera: Camera;
   images: ImagePose[];
   points: Point3D[];

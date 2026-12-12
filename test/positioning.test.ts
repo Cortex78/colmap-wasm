@@ -42,10 +42,10 @@ function problem(nc: number, np: number, noise: number, seed: number): { p: Posi
   };
 }
 
-test("recovers camera centres up to scale and translation", () => {
+test("recovers camera centres up to scale and translation", async () => {
   const { p, C } = problem(24, 1500, 0, 3);
   const start = positioningCost(p);
-  const r = solvePositioningCpu(p);
+  const r = await solvePositioningCpu(p);
   assert.ok(r.finalCost < start * 1e-6, `cost ${start} -> ${r.finalCost} (${r.termination})`);
   assert.equal(r.finalCost, positioningCost(p));
   // Compare centre offsets from the first centre, after the best scale.

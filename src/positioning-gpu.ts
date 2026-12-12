@@ -3,7 +3,7 @@
 // precision) and the dense centre system factorised on the CPU in double precision.
 // Specification: docs/gpu-positioning.md.
 
-import type { PositioningProblem, SolveSummary } from "./positioning.ts";
+import { armijo, type PositioningProblem, type SolveSummary } from "./positioning.ts";
 
 const WGSL = /* wgsl */ `
 struct Params {
@@ -75,15 +75,23 @@ fn obsScale(k: u32) -> f32 {
 fn evalCost(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: vec3<u32>) {
   let k = gid.x;
   var cost = 0.0;
+  var slope = 0.0;
   if (k < P.no) {
     let d = obsDir[k];
-    let r = d.xyz - obsScale(k) * (obsPoint(k) - obsCentre(k));
+    let s = obsScale(k);
+    let u = obsPoint(k) - obsCentre(k);
+    let r = d.xyz - s * u;
     let z = dot(r, r);
     let inlier = z <= P.lossB;
+    let q = d.w * select(P.lossA / sqrt(z), 1.0, inlier);
     cost = d.w * select(2.0 * P.lossA * sqrt(z) - P.lossB, z, inlier);
-    if (WRITE == 1u) { obsState[k] = vec4<f32>(r, d.w * select(P.lossA / sqrt(z), 1.0, inlier)); }
+    // Slope of the cost along the step at this point (Ceres' cubic line search uses it).
+    let ij = obsIdx[k];
+    let dcdx = stepV3(4u * ij.x) - stepV3(P.offPts + 4u * ij.y);
+    slope = q * (s * dot(r, dcdx) - dot(u, r) * stepBuf[P.offScales + k]);
+    if (WRITE == 1u) { obsState[k] = vec4<f32>(r, q); }
   }
-  let t = reduce4(li, vec4<f32>(cost, 0.0, 0.0, 0.0), 256u);
+  let t = reduce4(li, vec4<f32>(cost, slope, 0.0, 0.0), 256u);
   if (li == 0u) { partials[wid.x] = t; }
 }
 
@@ -477,11 +485,13 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   };
   const pairDispatch: [number, number] = [Math.min(st.npairs, 65535), Math.ceil(st.npairs / 65535)];
   const wgPts = Math.ceil(np / 64);
-  const evaluate = async (alpha: number, write: boolean) => {
+  const sample = async (alpha: number, write: boolean) => {
     setParams(0, alpha);
     const r = await readback(run([[write ? P.evalWrite : P.evalCost, wgObs]]), B.partials, 16 * wgObs);
-    return 0.5 * sumPartials(r, wgObs)[0];
+    const t = sumPartials(r, wgObs);
+    return { x: alpha, f: 0.5 * t[0], g: t[1] };
   };
+  const evaluate = async (alpha: number, write: boolean) => (await sample(alpha, write)).f;
   const norms = async (alpha: number, write: boolean) => {
     setParams(0, alpha);
     const r = await readback(run([[write ? P.update : P.norms, wgState]]), B.partials, 16 * wgState);
@@ -544,26 +554,11 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
         if (radius < 1e-32) { termination = "CONVERGENCE (minimum trust region radius)"; break; }
         continue;
       }
-      // Projected Armijo line search, as in the CPU reference.
-      let step = 1, f = await evaluate(1, false);
-      if (slope0 < 0) {
-        let prevStep = 0, prevF = cost;
-        for (let it = 0; it < 20 && f > cost + 1e-4 * step * slope0; it++) {
-          let next = -slope0 * step * step / (2 * (f - cost - slope0 * step));
-          if (prevStep > 0) {
-            const d1 = f - cost - slope0 * step, d2 = prevF - cost - slope0 * prevStep;
-            const den = step * step * prevStep * prevStep * (step - prevStep);
-            const ca = (prevStep * prevStep * d1 - step * step * d2) / den;
-            const cb = (-prevStep * prevStep * prevStep * d1 + step * step * step * d2) / den;
-            const disc = cb * cb - 3 * ca * slope0;
-            if (ca !== 0 && disc >= 0) next = (-cb + Math.sqrt(disc)) / (3 * ca);
-          }
-          if (!Number.isFinite(next)) next = 0.5 * step;
-          next = Math.min(0.6 * step, Math.max(1e-3 * step, next));
-          prevStep = step; prevF = f; step = next;
-          f = await evaluate(step, false);
-        }
-      }
+      // Ceres' projected Armijo search; the minimum-step test uses the largest centre step.
+      let dirMax = 0;
+      for (let e = 0; e < stepC.length; e++) dirMax = Math.max(dirMax, Math.abs(stepC[e]));
+      const ls = await armijo(cost, slope0, dirMax, (a) => sample(a, false));
+      const step = ls.step, f = ls.f;
       if (oneSuccess) {
         const nn = await norms(step, false);
         if (nn.d <= 1e-8 * (nn.x + 1e-8)) { termination = "CONVERGENCE (parameter tolerance)"; break; }

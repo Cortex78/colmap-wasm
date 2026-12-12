@@ -41,7 +41,7 @@ export async function solveInWorker(m: Heap, descriptor: number, log: (line: str
     }
   }
   const q = readProblem(m, descriptor);
-  const r = solvePositioningCpu(q);
+  const r = await solvePositioningCpu(q);
   log(`external positioning on the CPU: ${describe(r)}`);
   if (!Number.isFinite(r.finalCost)) return false;
   writeSolution(m, descriptor, q);

@@ -160,7 +160,7 @@ for (const [label, file] of builds) {
     external = { initial: positioningCost(p), centres: p.centers.length / 3, points: p.points.length / 3, obs: p.scales.length };
     if (mode !== "cpu") return false;
     const trace = [];
-    Object.assign(external, solvePositioningCpu(p, (l) => {
+    Object.assign(external, await solvePositioningCpu(p, (l) => {
       const m = l.match(/positioning (\d+): cost ([-+0-9.e]+), quality ([-+0-9.e]+), radius ([-+0-9.e]+), step ([-+0-9.e]+)/);
       if (m) trace.push({ cost: +m[2], quality: +m[3], radius: +m[4], step: +m[5] });
     }), { trace });

@@ -71,6 +71,91 @@ export function positioningCost(p: PositioningProblem, c = p.centers, X = p.poin
   return 0.5 * cost;
 }
 
+/** A line-search sample: step x, cost f and the cost's slope g along the direction there. */
+export interface Sample { x: number; f: number; g: number }
+
+/**
+ * Ceres' step-size choice for its Armijo search with CUBIC interpolation: the polynomial through
+ * the samples' values and slopes (degree 3, or 5 with a previous sample), minimised on [lo, hi]
+ * at its critical points, the interval's ends and middle, and the samples inside it.
+ */
+export function interpolatedStep(samples: Sample[], lo: number, hi: number): number {
+  const m = 2 * samples.length, deg = m - 1;
+  const A: number[][] = [], rhs: number[] = [];
+  for (const sm of samples) {
+    A.push(Array.from({ length: m }, (_, j) => sm.x ** (deg - j))); rhs.push(sm.f);
+    A.push(Array.from({ length: m }, (_, j) => (j < deg ? (deg - j) * sm.x ** (deg - j - 1) : 0))); rhs.push(sm.g);
+  }
+  // Gaussian elimination with full pivoting (Ceres: FullPivLU), coefficients highest degree first.
+  const n = m, perm = Array.from({ length: n }, (_, i) => i);
+  for (let k = 0; k < n; k++) {
+    let pr = k, pc = k, best = 0;
+    for (let r = k; r < n; r++) for (let c = k; c < n; c++) if (Math.abs(A[r][c]) > best) { best = Math.abs(A[r][c]); pr = r; pc = c; }
+    if (best === 0) break;
+    [A[k], A[pr]] = [A[pr], A[k]]; [rhs[k], rhs[pr]] = [rhs[pr], rhs[k]];
+    for (const row of A) [row[k], row[pc]] = [row[pc], row[k]];
+    [perm[k], perm[pc]] = [perm[pc], perm[k]];
+    for (let r = k + 1; r < n; r++) {
+      const f = A[r][k] / A[k][k];
+      if (f === 0) continue;
+      for (let c = k; c < n; c++) A[r][c] -= f * A[k][c];
+      rhs[r] -= f * rhs[k];
+    }
+  }
+  const y = new Array(n).fill(0);
+  for (let k = n - 1; k >= 0; k--) {
+    if (A[k][k] === 0) { y[k] = 0; continue; }
+    let v = rhs[k];
+    for (let c = k + 1; c < n; c++) v -= A[k][c] * y[c];
+    y[k] = v / A[k][k];
+  }
+  const coef = new Array(n).fill(0);
+  for (let k = 0; k < n; k++) coef[perm[k]] = y[k];
+  const poly = (x: number) => coef.reduce((v, c) => v * x + c, 0);
+  const dpoly = (x: number) => coef.slice(0, deg).reduce((v, c, j) => v * x + c * (deg - j), 0);
+  let bestX = (lo + hi) / 2, bestF = poly(bestX);
+  const consider = (x: number) => { const f = poly(x); if (f < bestF) { bestF = f; bestX = x; } };
+  consider(lo); consider(hi);
+  // Critical points: sign changes of the derivative on a fine grid, refined by bisection.
+  const N = 512;
+  let x0 = lo, d0 = dpoly(lo);
+  for (let i = 1; i <= N; i++) {
+    const x1 = lo + ((hi - lo) * i) / N, d1 = dpoly(x1);
+    if (d0 === 0) consider(x0);
+    else if (d0 * d1 < 0) {
+      let a = x0, b = x1, da = d0;
+      for (let it = 0; it < 80; it++) { const mid = 0.5 * (a + b), dm = dpoly(mid); if (da * dm <= 0) b = mid; else { a = mid; da = dm; } }
+      consider(0.5 * (a + b));
+    }
+    x0 = x1; d0 = d1;
+  }
+  for (const sm of samples) if (sm.x >= lo && sm.x <= hi) consider(sm.x);
+  return bestX;
+}
+
+/**
+ * Ceres' projected Armijo search (sufficient decrease 1e-4, CUBIC interpolation, contraction
+ * between 1e-3 and 0.6, at most 20 iterations); `trial` evaluates the projected point at a step.
+ * Returns the step and its cost; on failure, Ceres keeps the full step.
+ */
+export async function armijo(
+  cost: number, slope: number, dirMax: number, trial: (a: number) => Sample | Promise<Sample>,
+): Promise<{ step: number; f: number }> {
+  const start: Sample = { x: 0, f: cost, g: slope };
+  let previous: Sample | null = null;
+  let current = await trial(1);
+  for (let it = 1; !(Number.isFinite(current.f) && current.f <= cost + 1e-4 * slope * current.x); it++) {
+    if (it >= 20) { const full = await trial(1); return { step: 1, f: full.f }; }
+    const next = Number.isFinite(current.f)
+      ? interpolatedStep(previous ? [start, current, previous] : [start, current], 1e-3 * current.x, 0.6 * current.x)
+      : Math.min(Math.max(0.5 * current.x, 1e-3 * current.x), 0.6 * current.x);
+    if (next * dirMax < 1e-9) { const full = await trial(1); return { step: 1, f: full.f }; }
+    previous = current;
+    current = await trial(next);
+  }
+  return { step: current.x, f: current.f };
+}
+
 export interface SolveSummary {
   initialCost: number;
   finalCost: number;
@@ -85,11 +170,11 @@ export interface SolveSummary {
  * updates of Ceres 2.2; each step solved exactly by eliminating the scales, then the points,
  * then a dense Cholesky factorisation of the centre system. Writes the solution into `p`.
  */
-export function solvePositioningCpu(
+export async function solvePositioningCpu(
   p: PositioningProblem,
   log?: (s: string) => void,
   debug?: (S: Float64Array, gc: Float64Array) => void,
-): SolveSummary {
+): Promise<SolveSummary> {
   const t0 = performance.now();
   const nc = p.centers.length / 3, np = p.points.length / 3, no = p.scales.length;
   const a = p.lossScale, b = a * a, lb = p.scaleLowerBound;
@@ -306,39 +391,36 @@ export function solvePositioningCpu(
       if (radius < 1e-32) { termination = "CONVERGENCE (minimum trust region radius)"; break; }
       continue;
     }
-    // Projected Armijo line search along the step (cubic interpolation, Ceres defaults).
+    // Projected Armijo line search along the step (Ceres: cubic interpolation with slopes).
     const { gc, gX, gs } = gradient(c, X, s);
-    let slope0 = 0;
-    for (let e = 0; e < gc.length; e++) slope0 += gc[e] * dc[e];
-    for (let e = 0; e < gX.length; e++) slope0 += gX[e] * dX[e];
-    for (let k = 0; k < no; k++) slope0 += gs[k] * ds[k];
-    const trial = (alpha: number) => {
-      const c2 = c.map((v, e) => v + alpha * dc[e]), X2 = X.map((v, e) => v + alpha * dX[e]);
-      const s2 = s.map((v, k) => (k === fixed ? v : project(v + alpha * ds[k])));
-      return { c2, X2, s2, f: evaluate(c2, X2, s2, false) };
-    };
-    let step = 1, best = trial(1);
-    if (slope0 < 0) {
-      let prevStep = 0, prevF = cost;
-      for (let it = 0; it < 20 && best.f > cost + 1e-4 * step * slope0; it++) {
-        // Quadratic through (0, cost, slope0) and (step, f); contraction in [1e-3, 0.6] of the step.
-        let next = -slope0 * step * step / (2 * (best.f - cost - slope0 * step));
-        if (prevStep > 0) {
-          // Cubic through the last two trial points and the start.
-          const d1 = best.f - cost - slope0 * step, d2 = prevF - cost - slope0 * prevStep;
-          const den = step * step * prevStep * prevStep * (step - prevStep);
-          const ca = (prevStep * prevStep * d1 - step * step * d2) / den;
-          const cb = (-prevStep * prevStep * prevStep * d1 + step * step * step * d2) / den;
-          const disc = cb * cb - 3 * ca * slope0;
-          if (ca !== 0 && disc >= 0) next = (-cb + Math.sqrt(disc)) / (3 * ca);
+    let slope0 = 0, dirMax = 0;
+    for (let e = 0; e < gc.length; e++) { slope0 += gc[e] * dc[e]; dirMax = Math.max(dirMax, Math.abs(dc[e])); }
+    for (let e = 0; e < gX.length; e++) { slope0 += gX[e] * dX[e]; dirMax = Math.max(dirMax, Math.abs(dX[e])); }
+    for (let k = 0; k < no; k++) { slope0 += gs[k] * ds[k]; dirMax = Math.max(dirMax, Math.abs(ds[k])); }
+    const trialState = (alpha: number) => ({
+      c2: c.map((v, e) => v + alpha * dc[e]), X2: X.map((v, e) => v + alpha * dX[e]),
+      s2: s.map((v, k) => (k === fixed ? v : project(v + alpha * ds[k]))),
+    });
+    // Cost and its slope along the step at a projected trial point.
+    const sample = (alpha: number): Sample => {
+      const { c2, X2, s2 } = trialState(alpha);
+      let f = 0, g = 0;
+      for (let k = 0; k < no; k++) {
+        const i = 3 * p.obsCenter[k], j = 3 * p.obsPoint[k], sk = s2[k];
+        let z = 0, rdd = 0, ur = 0;
+        for (let e = 0; e < 3; e++) {
+          const u = X2[j + e] - c2[i + e], r = p.obsDir[3 * k + e] - sk * u;
+          z += r * r; rdd += r * (dc[i + e] - dX[j + e]); ur += u * r;
         }
-        if (!Number.isFinite(next)) next = 0.5 * step;
-        next = Math.min(0.6 * step, Math.max(1e-3 * step, next));
-        prevStep = step; prevF = best.f;
-        step = next;
-        best = trial(step);
+        const w = p.obsWeight[k], q = w * (z <= b ? 1 : a / Math.sqrt(z));
+        f += w * (z <= b ? z : 2 * a * Math.sqrt(z) - b);
+        g += q * (sk * rdd - ur * ds[k]);
       }
-    }
+      return { x: alpha, f: 0.5 * f, g };
+    };
+    const ls = await armijo(cost, slope0, dirMax, sample);
+    const step = ls.step;
+    const best = { ...trialState(step), f: ls.f };
     const candCost = best.f;
     // Ceres' tests, in its order.
     if (oneSuccess) {

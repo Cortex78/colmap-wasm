@@ -12,7 +12,7 @@ struct Params {
   nc: u32, np: u32, no: u32, npairs: u32,
   fixedScale: i32, offPts: u32, offScales: u32, nState: u32,
   lossA: f32, lossB: f32, lb: f32, invRadius: f32,
-  alpha: f32, pad0: f32, pad1: f32, pad2: f32,
+  alpha: f32, evalAlpha: f32, pad1: f32, pad2: f32,   // alpha: update; evalAlpha: evalCost
 };
 @group(0) @binding(0) var<uniform> P: Params;
 
@@ -65,14 +65,14 @@ fn reduce4(li: u32, v: vec4<f32>, size: u32) -> vec4<f32> {
   return red[0];
 }
 
-fn obsCentre(k: u32) -> vec3<f32> { let i = obsIdx[k].x; return stateV3(4u * i) + P.alpha * stepV3(4u * i); }
-fn obsPoint(k: u32) -> vec3<f32> { let j = obsIdx[k].y; return stateV3(P.offPts + 4u * j) + P.alpha * stepV3(P.offPts + 4u * j); }
+fn obsCentre(k: u32) -> vec3<f32> { let i = obsIdx[k].x; return stateV3(4u * i) + P.evalAlpha * stepV3(4u * i); }
+fn obsPoint(k: u32) -> vec3<f32> { let j = obsIdx[k].y; return stateV3(P.offPts + 4u * j) + P.evalAlpha * stepV3(P.offPts + 4u * j); }
 fn obsScale(k: u32) -> f32 {
-  let s = state[P.offScales + k] + P.alpha * stepBuf[P.offScales + k];
+  let s = state[P.offScales + k] + P.evalAlpha * stepBuf[P.offScales + k];
   return select(max(s, P.lb), s, i32(k) == P.fixedScale);
 }
 
-// Cost at state + alpha * step (scales projected onto the bound); WRITE also keeps r and the robust weight.
+// Cost at state + evalAlpha * step (scales projected onto the bound); WRITE also keeps r and the robust weight.
 @compute @workgroup_size(256)
 fn evalCost(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: vec3<u32>) {
   let k = gid.x;
@@ -417,7 +417,8 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   }
   const wgObs = Math.ceil(no / 256), wgState = Math.ceil(nState / 256);
   const B = {
-    params: device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+    // Two parameter slots (256 bytes apart), so that one submission can hold two settings.
+    params: device.createBuffer({ size: 512, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     state: buf(state0), step: buf(4 * nState), obsIdx: buf(idx), obsDir: buf(dir), obsState: buf(16 * no),
     scal: buf(4 * (2 * nc + 2 * np + 2 * no)), aux: buf(32 * no), partials: buf(16 * Math.max(wgObs, wgState)),
     csrPt: buf(st.csrPt), csrCam: buf(st.csrCam), pairs: buf(st.pairs), pointData: buf(48 * np), camOut: buf(48 * nc),
@@ -440,10 +441,12 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   };
   // Bind groups per pipeline, from the bindings its layout uses.
   const g1 = [B.state, B.step, B.obsIdx, B.obsDir, B.obsState, B.scal, B.aux, B.partials];
-  const groups = new Map<GPUComputePipeline, GPUBindGroup[]>();
+  const groups = new Map<GPUComputePipeline, GPUBindGroup[]>(), slot1 = new Map<GPUComputePipeline, GPUBindGroup>();
   const bind = (pl: GPUComputePipeline, csr: GPUBuffer | null, used: { g1: number[]; g2: number[] }) => {
     const g2 = [csr, B.pointData, B.camOut, B.sMat, B.yc];
-    const list = [device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: B.params } }] })];
+    const p0 = (offset: number) => device.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: B.params, offset, size: 64 } }] });
+    const list = [p0(0)];
+    slot1.set(pl, p0(256));
     list.push(device.createBindGroup({ layout: pl.getBindGroupLayout(1), entries: used.g1.map((b) => ({ binding: b, resource: { buffer: g1[b] } })) }));
     if (used.g2.length) list.push(device.createBindGroup({ layout: pl.getBindGroupLayout(2), entries: used.g2.map((b) => ({ binding: b, resource: { buffer: g2[b]! } })) }));
     groups.set(pl, list);
@@ -463,12 +466,17 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   const params = new ArrayBuffer(64), pu = new Uint32Array(params), pi = new Int32Array(params), pf = new Float32Array(params);
   pu.set([nc, np, no, st.npairs]); pi[4] = fixed; pu.set([offPts, offScales, nState], 5);
   pf[8] = p.lossScale; pf[9] = p.lossScale * p.lossScale; pf[10] = lb;
-  const setParams = (invRadius: number, alpha: number) => { pf[11] = invRadius; pf[12] = alpha; device.queue.writeBuffer(B.params, 0, params); };
-  const run = (steps: [GPUComputePipeline, number, number?][], enc = device.createCommandEncoder()) => {
-    for (const [pl, x, y] of steps) {
+  // invRadius: the LM damping; alpha: the step length of update; evalAlpha: of evalCost.
+  const setParams = (invRadius: number, alpha: number, evalAlpha = alpha, slot = 0) => {
+    pf[11] = invRadius; pf[12] = alpha; pf[13] = evalAlpha;
+    device.queue.writeBuffer(B.params, 256 * slot, params);
+  };
+  type Step = [GPUComputePipeline, number, number?, number?];   // pipeline, workgroups x, y, parameter slot
+  const run = (steps: Step[], enc = device.createCommandEncoder()) => {
+    for (const [pl, x, y, slot] of steps) {
       const pass = enc.beginComputePass();
       pass.setPipeline(pl);
-      groups.get(pl)!.forEach((g, i) => pass.setBindGroup(i, g));
+      groups.get(pl)!.forEach((g, i) => pass.setBindGroup(i, i === 0 && slot === 1 ? slot1.get(pl)! : g));
       pass.dispatchWorkgroups(x, y ?? 1);
       pass.end();
     }
@@ -517,19 +525,6 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       o.log?.(`GPU centre solve unavailable (${e instanceof Error ? e.message : String(e)}); factorising on the CPU`);
     }
   }
-  // One readback buffer for several sources: the model partials, the solver's status and the centre step.
-  const readMany = async (enc: GPUCommandEncoder, parts: [GPUBuffer, number][]) => {
-    const total = parts.reduce((a, [, b]) => a + b, 0);
-    const rb = device.createBuffer({ size: total, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    let at = 0;
-    for (const [src, bytes] of parts) { enc.copyBufferToBuffer(src, 0, rb, at, bytes); at += bytes; }
-    device.queue.submit([enc.finish()]);
-    await rb.mapAsync(GPUMapMode.READ);
-    const all = new Float32Array(rb.getMappedRange().slice(0));
-    rb.unmap(); rb.destroy();
-    at = 0;
-    return parts.map(([, bytes]) => { const v = all.subarray(at / 4, (at + bytes) / 4); at += bytes; return v; });
-  };
   // The centre system on the CPU in f64 (the reference, and the fallback when a GPU pivot fails).
   const cpuCentre = async () => {
     const S = await readback(device.createCommandEncoder(), B.sMat, 4 * n * n);
@@ -553,25 +548,78 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   let iterations = 0, successful = 0, termination = "NO_CONVERGENCE (maximum iterations)";
   let tAssemble = 0, tChol = 0;
   const Sd = new Float64Array(n * n), ycd = new Float64Array(n), stepC = new Float32Array(4 * nc), ycf = new Float32Array(n);
+  // A staging buffer for the readback of a whole iteration; copies are recorded between passes,
+  // since several passes write their sums to the same partials buffer.
+  const stageBytes = 16 * (3 * wgObs + wgState + 1 + nc);
+  const stage = device.createBuffer({ size: stageBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  made.push(stage);
+  let stageAt = 0;
+  const toStage = (enc: GPUCommandEncoder, src: GPUBuffer, bytes: number) => {
+    const at = stageAt;
+    enc.copyBufferToBuffer(src, 0, stage, at, bytes);
+    stageAt += bytes;
+    return at / 4;
+  };
+  const submitStage = async (enc: GPUCommandEncoder) => {
+    device.queue.submit([enc.finish()]);
+    const bytes = stageAt;
+    stageAt = 0;
+    await stage.mapAsync(GPUMapMode.READ, 0, bytes);
+    const out = new Float32Array(stage.getMappedRange(0, bytes).slice(0));
+    stage.unmap();
+    return out;
+  };
+  const sumAt = (r: Float32Array, at: number, groups: number) => sumPartials(r.subarray(at, at + 4 * groups), groups);
+  // An accepted step is applied at the start of the next submission: the update, then the cost at the new state.
+  let pendingStep: number | null = null;
+  const applyPending = (enc: GPUCommandEncoder) => {
+    setParams(0, pendingStep!, 0, 1);
+    run([[P.update, wgState, 1, 1], [P.evalWrite, wgObs, 1, 1]], enc);
+    return toStage(enc, B.partials, 16 * wgObs);
+  };
+  const flushPending = async () => {
+    if (pendingStep === null) return;
+    const enc = device.createCommandEncoder(), at = applyPending(enc);
+    cost = 0.5 * sumAt(await submitStage(enc), at, wgObs)[0];
+    pendingStep = null;
+  };
   try {
     while (iterations < p.maxIterations) {
       iterations++;
       const ta = performance.now();
-      setParams(1 / radius, 0);
-      const steps: [GPUComputePipeline, number, number?][] = [];
+      if (!solver) await flushPending();
+      const enc = device.createCommandEncoder();
+      const atCost = pendingStep !== null ? applyPending(enc) : -1;
+      // The assembly at the damping of this iteration; evalCost and the norms at the full step.
+      setParams(1 / radius, 1, 1, 0);
+      const steps: Step[] = [];
       if (!reuseDiagonal) steps.push([P.obs[1], wgObs], [P.point[1], wgPts], [P.cam[1], nc]);
       reuseDiagonal = true;
       steps.push([P.obs[2], wgObs], [P.point[2], wgPts], [P.cam[2], nc], [P.pair, ...pairDispatch]);
-      let enc = run(steps);
-      let mr: Float32Array, stepNow: Float32Array;
-      let gpuOk = false;
+      run(steps, enc);
+      let model = 0, slope0 = 0, stepNow = stepC, gpuOk = false;
+      let full: { x: number; f: number; g: number } | null = null, fullNorms: { x: number; d: number } | null = null;
       if (solver) {
+        // One submission: the pending update, assembly, centre solve, back-substitution, the model,
+        // the first line-search sample and the norms at the full step.
         solver.encode(enc, 1e-6);
         run([[P.backPoint, wgPts], [P.backObs, wgObs]], enc);
-        const [m, inf, stp] = await readMany(enc, [[B.partials, 16 * wgObs], [solver.info, 16], [B.step, 16 * nc]]);
-        mr = m; stepNow = stp;
-        gpuOk = !(inf[0] > 0);
-        if (!gpuOk) fallbacks++;
+        const atModel = toStage(enc, B.partials, 16 * wgObs);
+        run([[P.evalCost, wgObs]], enc);
+        const atFull = toStage(enc, B.partials, 16 * wgObs);
+        run([[P.norms, wgState]], enc);
+        const atNorms = toStage(enc, B.partials, 16 * wgState);
+        const atInfo = toStage(enc, solver.info, 16), atStep = toStage(enc, B.step, 16 * nc);
+        const r = await submitStage(enc);
+        if (atCost >= 0) { cost = 0.5 * sumAt(r, atCost, wgObs)[0]; pendingStep = null; }
+        gpuOk = !(r[atInfo] > 0);
+        if (gpuOk) {
+          [model, slope0] = sumAt(r, atModel, wgObs);
+          const t = sumAt(r, atFull, wgObs), q = sumAt(r, atNorms, wgState);
+          full = { x: 1, f: 0.5 * t[0], g: t[1] };
+          fullNorms = { x: Math.sqrt(q[0]), d: Math.sqrt(q[1]) };
+          stepNow = r.slice(atStep, atStep + 4 * nc);
+        } else fallbacks++;
         tAssemble += performance.now() - ta;
         if (gpuOk && o.check && (await cpuCentre())) {
           // The double-float solution (hi, lo) against the f64 one.
@@ -582,7 +630,6 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
         }
       } else {
         device.queue.submit([enc.finish()]);
-        mr = new Float32Array(0); stepNow = stepC;
       }
       if (!gpuOk) {
         const tc = performance.now();
@@ -594,10 +641,10 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
         device.queue.writeBuffer(B.yc, 0, ycf);
         device.queue.writeBuffer(B.step, 0, stepC);
         setParams(1 / radius, 0);
-        mr = await readback(run([[P.backPoint, wgPts], [P.backObs, wgObs]]), B.partials, 16 * wgObs);
+        const mr = await readback(run([[P.backPoint, wgPts], [P.backObs, wgObs]]), B.partials, 16 * wgObs);
+        [model, slope0] = sumPartials(mr, wgObs);
         stepNow = stepC;
       }
-      const [model, slope0] = sumPartials(mr, wgObs);
       if (!(model > 0)) {
         radius /= decreaseFactor; decreaseFactor *= 2;
         if (radius < 1e-32) { termination = "CONVERGENCE (minimum trust region radius)"; break; }
@@ -607,18 +654,17 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       let dirMax = 0;
       for (let e = 0; e < 4 * nc; e++) dirMax = Math.max(dirMax, Math.abs(stepNow[e]));
       const tl = performance.now();
-      const ls = await armijo(cost, slope0, dirMax, (a) => sample(a, false));
+      const ls = await armijo(cost, slope0, dirMax, (a) => (a === 1 && full ? full : sample(a, false)));
       tLine += performance.now() - tl;
       const step = ls.step, f = ls.f;
       if (oneSuccess) {
-        const nn = await norms(step, false);
+        const nn = step === 1 && fullNorms ? fullNorms : await norms(step, false);
         if (nn.d <= 1e-8 * (nn.x + 1e-8)) { termination = "CONVERGENCE (parameter tolerance)"; break; }
       }
       if (Math.abs(cost - f) <= p.functionTolerance * cost) { termination = "CONVERGENCE (function tolerance)"; break; }
       const quality = (cost - f) / model;
       if (quality > 1e-3) {
-        await norms(step, true);
-        cost = await evaluate(0, true);
+        pendingStep = step;
         successful++; oneSuccess = true;
         radius = Math.min(1e16, radius / Math.max(1 / 3, 1 - (2 * quality - 1) ** 3));
         decreaseFactor = 2; reuseDiagonal = false;
@@ -627,6 +673,7 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       }
       if (radius < 1e-32) { termination = "CONVERGENCE (minimum trust region radius)"; break; }
     }
+    await flushPending();
     const fin = await readback(device.createCommandEncoder(), B.state, 4 * nState);
     for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) p.centers[3 * i + e] = fin[4 * i + e];
     for (let j = 0; j < np; j++) for (let e = 0; e < 3; e++) p.points[3 * j + e] = fin[offPts + 4 * j + e];

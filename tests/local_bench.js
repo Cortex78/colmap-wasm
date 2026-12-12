@@ -6,7 +6,7 @@ const hf = await import('/port/tests/hf_bench.js');
 
 export async function localScene(name, { stride = 1, limit = Infinity } = {}) {
   const base = `/port/datasets/${name}`;
-  const list = (await (await fetch(`${base}/files.txt`)).text()).split(/\r?\n/).map(s => s.trim()).filter(s => /^images\/.+\.(jpe?g|png)$/i.test(s)).sort();
+  const list = (await (await fetch(`${base}/files.txt`)).text()).split(/\r?\n/).map(s => s.trim().replace(/^images\//, '')).filter(s => /\.(jpe?g|png)$/i.test(s)).map(s => 'images/' + s).sort();
   const pick = list.filter((_, i) => i % stride === 0).slice(0, limit);
   const photos = [];
   for (let i = 0; i < pick.length; i += 16) photos.push(...await Promise.all(pick.slice(i, i + 16).map(async p => [p.split('/').pop(), await (await fetch(`${base}/${p}`)).blob()])));

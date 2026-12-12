@@ -128,3 +128,14 @@ see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Built for [Gausify Orbit](https://github.com/obraia/gausify-orbit), an
 in-browser orbit-video-to-Gaussian-Splatting app.
+
+## wasm64 and mapper bounds (branch memory64)
+
+`WASM64=1 npm run build:wasm` builds the same code for wasm64 (Memory64) as `wasm/colmap64.{mjs,wasm}`, which may use up to 16 GB where the wasm32 build stops at 4 GB. Chrome 133+ and Firefox 134+ run it; Safari does not. `reconstruct` and `estimatePoses` take:
+
+- `memory64: true | "auto" | false`: map with the wasm64 build (`"auto"`: where `supportsMemory64()` is true). Default `false`.
+- `maxTracks`: at most this many tracks, the longest first, enter global positioning and bundle adjustment (COLMAP `GlobalMapperOptions::keep_max_num_tracks`).
+- `tracksPerView`: stop selecting tracks once every image has this many (`track_required_tracks_per_view`).
+- `positioningIterations`, `bundleIterations`: solver iterations of global positioning and rounds of bundle adjustment.
+
+`node test/wasm-smoke.mjs` checks both builds (SIFT, mapping of a synthetic scene with and without a track cap, and a 5 GiB allocation in wasm64). The workflow `wasm-variants.yml` builds and checks both and publishes `dist/` and `wasm/` to the `build-memory64` branch.

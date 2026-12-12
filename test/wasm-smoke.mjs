@@ -1,0 +1,168 @@
+// Smoke test of the browser C API (native/entry/web.cc) through the Node builds
+// that `npm run build:wasm` leaves in wasm-test/: colmap-node.mjs (wasm32) and,
+// after `WASM64=1 npm run build:wasm`, colmap64-node.mjs (wasm64).
+//
+//   node test/wasm-smoke.mjs
+//
+// For each build: SIFT on a synthetic image; geometric verification, view-graph
+// calibration and the global mapper on a synthetic scene with known cameras, with
+// and without a track cap; for wasm64, an allocation past 4 GB.
+
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const builds = [["wasm32", "colmap-node.mjs"], ["wasm64", "colmap64-node.mjs"]].filter(([, f]) => existsSync(join(root, "wasm-test", f)));
+if (!builds.length) throw new Error("no build in wasm-test/: run npm run build:wasm first");
+
+let failures = 0;
+const ok = (cond, what) => {
+  console.log(`${cond ? "ok  " : "FAIL"} ${what}`);
+  if (!cond) failures++;
+};
+const at = (p) => Number(p);
+
+// Deterministic PRNG (mulberry32) and a normal variate.
+function rng(seed) {
+  let a = seed >>> 0;
+  const u = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const n = () => Math.sqrt(-2 * Math.log(u() + 1e-12)) * Math.cos(2 * Math.PI * u());
+  return { u, n };
+}
+
+const sub = (a, b) => a.map((v, i) => v - b[i]);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (a) => a.map((v) => v / Math.hypot(...a));
+const mv = (R, v) => R.map((r) => dot(r, v));
+const median = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+
+/** Synthetic scene: points in a cube, cameras on a ring looking at its centre (COLMAP axes: x right, y down, z forward). */
+function scene(r, { cameras = 10, points = 2500, f = 600, W = 800, H = 600, noise = 0.3 } = {}) {
+  const X = Array.from({ length: points }, () => [2 * r.u() - 1, 2 * r.u() - 1, 2 * r.u() - 1]);
+  const cams = Array.from({ length: cameras }, (_, i) => {
+    const a = (2 * Math.PI * i) / cameras, C = [4 * Math.cos(a), 4 * Math.sin(a), 0.8 * Math.sin(3 * a)];
+    const z = unit(sub([0, 0, 0], C)), x = unit(cross(z, [0, 0, 1])), y = cross(z, x);
+    return { C, R: [x, y, z] };
+  });
+  const obs = cams.map(({ C, R }) => {
+    const kp = [], id = new Map();
+    X.forEach((p, j) => {
+      const c = mv(R, sub(p, C));
+      if (c[2] <= 0.1) return;
+      const u = (f * c[0]) / c[2] + W / 2 + noise * r.n(), v = (f * c[1]) / c[2] + H / 2 + noise * r.n();
+      if (u < 0 || v < 0 || u >= W || v >= H) return;
+      id.set(j, kp.length / 6);
+      kp.push(u, v, 1, 0, 0, 1);
+    });
+    return { kp: new Float32Array(kp), id };
+  });
+  const matches = [];
+  for (let a = 0; a < cameras; a++)
+    for (let b = a + 1; b < cameras; b++) {
+      const ab = [];
+      for (const [j, ka] of obs[a].id) if (obs[b].id.has(j)) ab.push(ka, obs[b].id.get(j));
+      if (ab.length >= 30) matches.push({ a, b, ab: new Uint32Array(ab) });
+    }
+  return { cams, obs, matches, f, W, H };
+}
+
+function map(m, s, options = []) {
+  if (m._cw_map_begin(s.W, s.H) < 0) throw new Error(m.UTF8ToString(at(m._cw_error())));
+  options.forEach((v, key) => m._cw_map_option(key, v));
+  s.obs.forEach(({ kp }, i) => {
+    const name = at(m.stringToNewUTF8(`${i}.png`)), p = at(m._malloc(kp.byteLength));
+    m.HEAPF32.set(kp, p / 4);
+    if (m._cw_map_image(name, p, kp.length / 6) !== i) throw new Error("cw_map_image");
+    m._free(p);
+    m._free(name);
+  });
+  for (const { a, b, ab } of s.matches) {
+    const p = at(m._malloc(ab.byteLength));
+    m.HEAPU32.set(ab, p / 4);
+    if (m._cw_map_matches(a, b, p, ab.length / 2) < 0) throw new Error("cw_map_matches");
+    m._free(p);
+  }
+  const registered = m._cw_map_run(0);
+  if (registered < 0) throw new Error(m.UTF8ToString(at(m._cw_error())));
+  const poses = m.HEAPF64.slice(at(m._cw_res_poses()) / 8, at(m._cw_res_poses()) / 8 + 13 * s.obs.length);
+  const camera = m.HEAPF64.slice(at(m._cw_res_camera()) / 8, at(m._cw_res_camera()) / 8 + 3);
+  const points = m._cw_res_num_points();
+  m._cw_map_end();
+  // Relative rotations and scale-free camera distances against the truth.
+  const est = s.cams.map((_, i) => {
+    const p = poses.subarray(13 * i, 13 * i + 13);
+    const R = [[p[1], p[2], p[3]], [p[4], p[5], p[6]], [p[7], p[8], p[9]]], t = [p[10], p[11], p[12]];
+    return { ok: p[0] === 1, R, C: mv([0, 1, 2].map((c) => R.map((r) => r[c])), t).map((v) => -v) };
+  });
+  const rot = [], ratio = [];
+  for (let i = 0; i < est.length; i++)
+    for (let j = i + 1; j < est.length; j++) {
+      if (!est[i].ok || !est[j].ok) continue;
+      const rel = (A, B) => A.map((ra) => B.map((rb) => dot(ra, rb))); // A Bᵀ
+      const E = rel(est[j].R, est[i].R), G = rel(s.cams[j].R, s.cams[i].R);
+      const D = E.map((r) => G.map((g) => dot(r, g))); // E Gᵀ
+      rot.push((Math.acos(Math.min(1, Math.max(-1, (D[0][0] + D[1][1] + D[2][2] - 1) / 2))) * 180) / Math.PI);
+      ratio.push(Math.hypot(...sub(est[i].C, est[j].C)) / Math.hypot(...sub(s.cams[i].C, s.cams[j].C)));
+    }
+  const r0 = median(ratio);
+  return { registered, points, focal: camera[0], rot: median(rot), scale: median(ratio.map((v) => Math.abs(v / r0 - 1))) };
+}
+
+for (const [label, file] of builds) {
+  console.log(`--- ${label} (${file})`);
+  const { default: createModule } = await import(pathToFileURL(join(root, "wasm-test", file)).href);
+  const m = await createModule({ print: () => {}, printErr: () => {} });
+  const r = rng(7);
+
+  // SIFT on 640 × 480 grey blobs.
+  const W = 640, H = 480, rgb = new Uint8Array(W * H * 3).fill(128);
+  for (let k = 0; k < 400; k++) {
+    const cx = r.u() * W, cy = r.u() * H, s = 2 + r.u() * 10, v = r.u() < 0.5 ? 30 : 225;
+    for (let y = Math.max(0, Math.floor(cy - 3 * s)); y < Math.min(H, cy + 3 * s); y++)
+      for (let x = Math.max(0, Math.floor(cx - 3 * s)); x < Math.min(W, cx + 3 * s); x++) {
+        const w = Math.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * s * s)), i = 3 * (y * W + x);
+        rgb[i] = rgb[i + 1] = rgb[i + 2] = Math.round(rgb[i] * (1 - w) + v * w);
+      }
+  }
+  const p = at(m._malloc(rgb.length));
+  m.HEAPU8.set(rgb, p);
+  const n = m._cw_extract(p, W, H);
+  m._free(p);
+  const kp = m.HEAPF32.subarray(at(m._cw_keypoints()) / 4, at(m._cw_keypoints()) / 4 + 6 * Math.max(0, n));
+  ok(n > 100 && kp.every((v) => Number.isFinite(v)) && kp[0] >= 0 && kp[0] < W, `SIFT: ${n} features`);
+
+  // Mapping a known scene, then with at most 300 tracks.
+  const s = scene(r);
+  for (const [what, options] of [["default", []], ["300 tracks", [300]]]) {
+    const t = performance.now(), q = map(m, s, options);
+    ok(q.registered === s.cams.length, `${what}: ${q.registered} of ${s.cams.length} cameras, ${q.points} points, ${((performance.now() - t) / 1000).toFixed(1)} s`);
+    ok(Math.abs(q.focal / s.f - 1) < 0.02, `${what}: focal ${q.focal.toFixed(1)} (true ${s.f})`);
+    ok(q.rot < 0.5, `${what}: median relative rotation error ${q.rot.toFixed(3)} deg`);
+    ok(q.scale < 0.01, `${what}: median camera distance error ${(100 * q.scale).toFixed(3)} %`);
+  }
+
+  if (label === "wasm64") {
+    // Past the 4 GB of wasm32: 5 GiB in one block, written at both ends.
+    const size = 5 * 2 ** 30, big = at(m._malloc(size));
+    ok(big > 0, `malloc of 5 GiB at ${big}`);
+    if (big > 0) {
+      m.HEAPU8[big] = 1;
+      m.HEAPU8[big + size - 1] = 2;
+      ok(m.HEAPU8.length > 4 * 2 ** 30 && m.HEAPU8[big + size - 1] === 2, `memory ${(m.HEAPU8.length / 2 ** 30).toFixed(1)} GiB`);
+      m._free(big);
+    }
+  }
+}
+if (failures) {
+  console.error(`${failures} check(s) failed`);
+  process.exit(1);
+}
+console.log("all checks passed");

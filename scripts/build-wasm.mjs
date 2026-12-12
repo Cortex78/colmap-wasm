@@ -11,7 +11,7 @@
 //   (BOOST_INC overrides; Homebrew `boost` or Debian `libboost-dev`).
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -49,10 +49,28 @@ const env = { ...process.env, COLMAP_WASM_DIR: work, PYTHON: python(), BOOST_INC
 run("bash", [join(here, "fetch.sh")], { env });
 run("bash", [join(here, "build.sh")], { env });
 mkdirSync(out, { recursive: true });
-for (const f of ["colmap.mjs", "colmap.wasm"]) copyFileSync(join(work, "build", "colmap", f), join(out, f));
-// Types for the Emscripten module (native/entry/web.cc's C API).
-writeFileSync(
-  join(out, "colmap.d.mts"),
+// WASM64=1: the wasm64 (Memory64) variant, as colmap64.{mjs,wasm}.
+const wasm64 = process.env.WASM64 === "1";
+const built = join(work, wasm64 ? "build64" : "build", "colmap");
+const name = wasm64 ? "colmap64" : "colmap";
+copyFileSync(join(built, "colmap.mjs"), join(out, `${name}.mjs`));
+// The .mjs loads its .wasm by name.
+copyFileSync(join(built, "colmap.wasm"), join(out, `${name}.wasm`));
+if (wasm64) {
+  const glue = join(out, `${name}.mjs`);
+  writeFileSync(glue, readFileSync(glue, "utf8").replaceAll("colmap.wasm", "colmap64.wasm"));
+}
+// Node build of the same module, for test/wasm-smoke.mjs.
+mkdirSync(join(root, "wasm-test"), { recursive: true });
+copyFileSync(join(built, "colmap-node.mjs"), join(root, "wasm-test", `${name}-node.mjs`));
+copyFileSync(join(built, "colmap-node.wasm"), join(root, "wasm-test", `${name}-node.wasm`));
+{
+  const glue = join(root, "wasm-test", `${name}-node.mjs`);
+  writeFileSync(glue, readFileSync(glue, "utf8").replaceAll("colmap-node.wasm", `${name}-node.wasm`));
+}
+// Types for the Emscripten module (native/entry/web.cc's C API), the same for both variants.
+for (const types of ["colmap.d.mts", "colmap64.d.mts"]) writeFileSync(
+  join(out, types),
   `export interface ColmapModule {
   HEAPU8: Uint8Array;
   HEAPF32: Float32Array;
@@ -66,6 +84,7 @@ writeFileSync(
   _cw_keypoints(): number;
   _cw_descriptors(): number;
   _cw_map_begin(width: number, height: number): number;
+  _cw_map_option(key: number, value: number): number;
   _cw_map_image(name: number, keypoints: number, n: number): number;
   _cw_map_matches(a: number, b: number, matches: number, n: number): number;
   _cw_map_run(seed: number): number;
@@ -87,4 +106,4 @@ export default function createModule(options?: {
 }): Promise<ColmapModule>;
 `,
 );
-console.log(`COLMAP wasm → ${out}`);
+console.log(`COLMAP wasm${wasm64 ? "64" : ""} → ${out}`);

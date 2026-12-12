@@ -8,6 +8,20 @@ import { SiftMatcher } from "./sift-matcher.ts";
 import type { Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
 
 const newWorker = () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+const newWorker64 = () => new Worker(new URL("./worker64.js", import.meta.url), { type: "module" });
+
+/**
+ * Whether this browser runs wasm64 (Memory64): Chrome 133+ and Firefox 134+, not
+ * Safari. Then `reconstruct` can use the wasm64 build, which may use up to 16 GB.
+ */
+export function supportsMemory64(): boolean {
+  try {
+    // A module with one memory whose limits flag (0x04) says 64-bit.
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 0]));
+  } catch {
+    return false;
+  }
+}
 
 const aborted = () => new DOMException("cancelled", "AbortError");
 
@@ -84,6 +98,24 @@ export async function extractFeatures(images: ImageInput[], options: ExtractOpti
 export interface MapOptions {
   /** Seed for every RANSAC and the mapper (default 0): the same input gives the same cameras. */
   seed?: number;
+  /**
+   * Map with the wasm64 build (up to 16 GB instead of 4 GB). `true` needs a
+   * browser with Memory64 (`supportsMemory64()`); `"auto"` uses it where there
+   * is one. Default `false`: the wasm32 build, which is faster.
+   */
+  memory64?: boolean | "auto";
+  /**
+   * At most this many tracks enter global positioning and bundle adjustment,
+   * the longest first (COLMAP `GlobalMapperOptions::keep_max_num_tracks`;
+   * GLOMAP's guide suggests about 1000 per image). Bounds memory and time.
+   */
+  maxTracks?: number;
+  /** Stop selecting tracks once every image has this many (`track_required_tracks_per_view`). */
+  tracksPerView?: number;
+  /** Iterations of the global positioning solver (COLMAP default 100). */
+  positioningIterations?: number;
+  /** Rounds of bundle adjustment (`ba_num_iterations`, COLMAP default 3). */
+  bundleIterations?: number;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -103,12 +135,16 @@ export async function reconstruct(
 ): Promise<Reconstruction> {
   const { width, height } = features[0];
   if (features.some((f) => f.width !== width || f.height !== height)) throw new Error("All images must have the same size (one shared camera).");
-  const w = newWorker();
+  const wide = options.memory64 === true || (options.memory64 === "auto" && supportsMemory64());
+  if (wide && !supportsMemory64()) throw new Error("This browser has no wasm64 (Memory64); use Chrome 133+ or Firefox 134+, or memory64: false.");
+  const w = wide ? newWorker64() : newWorker();
+  // Keys as native/entry/web.cc MapOption.
+  const mapOptions = [options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations].map((v) => v ?? 0);
   let r: MapMessage;
   try {
     r = await request<MapMessage>(
       w,
-      { kind: "map", width, height, names, keypoints: features.map((f) => f.keypoints), matches, seed: options.seed ?? 0 },
+      { kind: "map", width, height, names, keypoints: features.map((f) => f.keypoints), matches, seed: options.seed ?? 0, options: mapOptions },
       options.onLog,
       options.signal,
     );
@@ -134,12 +170,11 @@ export async function reconstruct(
   return { camera: { model: "SIMPLE_PINHOLE", width, height, focal, cx, cy }, images, points };
 }
 
-export interface EstimateOptions {
+export interface EstimateOptions extends Omit<MapOptions, "onLog" | "signal"> {
   /** Image pairs to match (default: all pairs; see `sequentialPairs` for video frames). */
   pairs?: [number, number][];
   masks?: (Blob | null | undefined)[];
   workers?: number;
-  seed?: number;
   onProgress?: (p: Progress) => void;
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -181,7 +216,8 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const reconstruction = await reconstruct(names, features, matches, { seed: options.seed, onLog: options.onLog, signal });
+  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations } = options;
+  const reconstruction = await reconstruct(names, features, matches, { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, onLog: options.onLog, signal });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };
 }

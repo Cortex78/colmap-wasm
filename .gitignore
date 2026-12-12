@@ -6,3 +6,4 @@ wasm
 *.tgz
 site-dist
 .wrangler
+wasm-test

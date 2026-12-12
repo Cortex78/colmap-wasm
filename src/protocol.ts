@@ -4,7 +4,17 @@ import type { Features, PairMatches } from "./types.ts";
 
 export type WorkerRequest =
   | { kind: "extract"; id: number; data: Blob; mask?: Blob }
-  | { kind: "map"; width: number; height: number; names: string[]; keypoints: Float32Array[]; matches: PairMatches[]; seed: number };
+  | {
+      kind: "map";
+      width: number;
+      height: number;
+      names: string[];
+      keypoints: Float32Array[];
+      matches: PairMatches[];
+      seed: number;
+      /** Global mapper options by key (native/entry/web.cc MapOption); <= 0 keeps COLMAP's default. */
+      options?: number[];
+    };
 
 export interface FeaturesMessage extends Features {
   kind: "features";

@@ -1,0 +1,73 @@
+name: wasm32 and wasm64 builds
+
+# Builds COLMAP for wasm32 (up to 4 GB) and wasm64 (Memory64, up to 16 GB),
+# checks both through test/wasm-smoke.mjs, and publishes the package files
+# (dist/ and wasm/) to the build-memory64 branch.
+
+on:
+  push:
+    branches: [memory64]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libboost-dev
+
+      # Toolchain, sources and both build trees; native changes rebuild incrementally.
+      - uses: actions/cache@v4
+        with:
+          path: .colmap
+          key: colmap-${{ hashFiles('native/fetch.sh') }}-${{ hashFiles('scripts/build-wasm.mjs', 'native/**') }}
+          restore-keys: colmap-${{ hashFiles('native/fetch.sh') }}-
+
+      - name: wasm32
+        run: npm run build:wasm
+
+      - name: wasm64
+        run: WASM64=1 npm run build:wasm
+
+      - name: Smoke test of both builds
+        run: node test/wasm-smoke.mjs
+
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colmap-wasm-${{ github.sha }}
+          path: |
+            dist
+            wasm
+
+      - name: Publish to build-memory64
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          out=$(mktemp -d)
+          cp -r dist wasm package.json LICENSE THIRD_PARTY_NOTICES.md "$out"/
+          echo "Built from ${GITHUB_SHA} by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > "$out"/BUILD.txt
+          ls -la "$out"/wasm >> "$out"/BUILD.txt
+          cd "$out"
+          git init -q -b build-memory64
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "Package build of ${GITHUB_SHA}"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-memory64

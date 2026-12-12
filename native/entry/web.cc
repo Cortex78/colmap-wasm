@@ -17,7 +17,9 @@
 
 #include <emscripten/emscripten.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <iterator>
 #include <unordered_map>
 
 using namespace colmap;
@@ -59,6 +61,17 @@ std::vector<double> g_poses;       // by input index: registered, R (row-major),
 std::vector<double> g_points;      // x, y, z, error
 std::vector<int32_t> g_tracks;     // per point: length, then (input index, keypoint) pairs
 double g_camera_params[3];
+
+// Global mapper options set with cw_map_option between cw_map_begin and
+// cw_map_run; a value <= 0 keeps COLMAP's default.
+enum MapOption : int {
+  kKeepMaxNumTracks = 0,              // GlobalMapperOptions::keep_max_num_tracks
+  kTrackRequiredTracksPerView = 1,    // GlobalMapperOptions::track_required_tracks_per_view
+  kPositioningMaxNumIterations = 2,   // global_positioning.solver_options.max_num_iterations
+  kBundleAdjustmentNumIterations = 3, // GlobalMapperOptions::ba_num_iterations
+  kNumMapOptions = 4,
+};
+double g_map_options[kNumMapOptions];
 
 }  // namespace
 
@@ -108,6 +121,17 @@ EMSCRIPTEN_KEEPALIVE int cw_map_begin(int width, int height) {
     rig.AddRefSensor(g_camera.SensorId());
     g_rig_id = g_db->WriteRig(rig);
     g_image_ids.clear();
+    std::fill(std::begin(g_map_options), std::end(g_map_options), 0.0);
+    return 0;
+  });
+}
+
+/** Sets a global mapper option (MapOption) for the next cw_map_run; <= 0 keeps the default. */
+EMSCRIPTEN_KEEPALIVE int cw_map_option(int key, double value) {
+  return Guard([&] {
+    THROW_CHECK_GE(key, 0);
+    THROW_CHECK_LT(key, static_cast<int>(kNumMapOptions));
+    g_map_options[key] = value;
     return 0;
   });
 }
@@ -197,6 +221,13 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     GlobalPipelineOptions options;
     options.num_threads = 1;
     options.random_seed = seed;
+    const auto set = [](MapOption key, int* field) {
+      if (g_map_options[key] > 0) *field = static_cast<int>(g_map_options[key]);
+    };
+    set(kKeepMaxNumTracks, &options.mapper.keep_max_num_tracks);
+    set(kTrackRequiredTracksPerView, &options.mapper.track_required_tracks_per_view);
+    set(kPositioningMaxNumIterations, &options.mapper.global_positioning.solver_options.max_num_iterations);
+    set(kBundleAdjustmentNumIterations, &options.mapper.ba_num_iterations);
     auto manager = std::make_shared<ReconstructionManager>();
     GlobalPipeline(options, g_db, manager).Run();
     std::fprintf(stderr, "[colmap] global mapper in %.1f s\n", timer.ElapsedSeconds());

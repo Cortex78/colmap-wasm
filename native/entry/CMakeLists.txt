@@ -9,6 +9,19 @@ set(COLMAP_SRC "" CACHE PATH "COLMAP source root")
 set(PREFIX "" CACHE PATH "wasm dependency prefix")
 set(BOOST_INC "" CACHE PATH "directory containing boost/")
 set(VERSION_CC "" CACHE FILEPATH "version.cc generated from COLMAP's version.cc.in")
+# wasm64 (Memory64): the same code with 64-bit pointers and up to 16 GB of memory
+# (Chrome 133+, Firefox 134+; not Safari). The dependencies must be built with
+# -sMEMORY64=1 too (build.sh does it when WASM64=1).
+option(COLMAP_WASM64 "Build for wasm64 (Memory64)" OFF)
+if(COLMAP_WASM64)
+  set(MEMORY_FLAGS -sMEMORY64=1 -sMAXIMUM_MEMORY=16GB)
+else()
+  set(MEMORY_FLAGS -sMAXIMUM_MEMORY=4GB)
+endif()
+# Exports that take or return pointers: in wasm64 these convert BigInt <-> Number,
+# in wasm32 pointer results above 2 GB come back unsigned.
+set(POINTER_SIGS "SIGNATURE_CONVERSIONS=cw_error:p,cw_extract:_p__,cw_keypoints:p,cw_descriptors:p,cw_map_image:_pp_,cw_map_matches:___p_,cw_res_camera:p,cw_res_poses:p,cw_res_points:p,cw_res_tracks:p")
+set(WEB_EXPORTS _malloc,_free,_cw_error,_cw_extract,_cw_keypoints,_cw_descriptors,_cw_map_begin,_cw_map_option,_cw_map_image,_cw_map_matches,_cw_map_run,_cw_res_camera,_cw_res_poses,_cw_res_num_points,_cw_res_points,_cw_res_tracks_size,_cw_res_tracks,_cw_map_end)
 
 find_package(Eigen3 REQUIRED NO_MODULE)
 find_package(glog REQUIRED)
@@ -37,14 +50,14 @@ target_link_libraries(colmap_wasm PUBLIC colmap_vlfeat Ceres::ceres PoseLib::Pos
 
 add_executable(colmap_gm main.cc)
 target_link_libraries(colmap_gm colmap_wasm)
-target_link_options(colmap_gm PRIVATE -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sNODERAWFS=1
+target_link_options(colmap_gm PRIVATE -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sNODERAWFS=1
   -sEXIT_RUNTIME=1 -sSTACK_SIZE=8MB -fexceptions)
 
 add_executable(colmap_sift sift_main.cc)
 # Node tools are CommonJS: .cjs, so a "type": "module" package.json doesn't turn them into ES modules.
 set_target_properties(colmap_gm colmap_sift PROPERTIES SUFFIX ".cjs")
 target_link_libraries(colmap_sift colmap_wasm)
-target_link_options(colmap_sift PRIVATE -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sNODERAWFS=1
+target_link_options(colmap_sift PRIVATE -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sNODERAWFS=1
   -sEXIT_RUNTIME=1 -sSTACK_SIZE=8MB -fexceptions)
 
 # Browser build: ES module for a Web Worker (src/worker.ts).
@@ -52,6 +65,15 @@ add_executable(colmap_web web.cc)
 target_link_libraries(colmap_web colmap_wasm)
 set_target_properties(colmap_web PROPERTIES OUTPUT_NAME colmap SUFFIX ".mjs")
 target_link_options(colmap_web PRIVATE -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker
-  -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -fexceptions -sFILESYSTEM=0
-  -sEXPORTED_FUNCTIONS=_malloc,_free,_cw_error,_cw_extract,_cw_keypoints,_cw_descriptors,_cw_map_begin,_cw_map_image,_cw_map_matches,_cw_map_run,_cw_res_camera,_cw_res_poses,_cw_res_num_points,_cw_res_points,_cw_res_tracks_size,_cw_res_tracks,_cw_map_end
+  -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sSTACK_SIZE=8MB -fexceptions -sFILESYSTEM=0
+  -sEXPORTED_FUNCTIONS=${WEB_EXPORTS} -s${POINTER_SIGS}
+  -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,HEAP32,HEAPU32,UTF8ToString,stringToNewUTF8)
+
+# The same module for Node (ENVIRONMENT=node), for test/wasm-smoke.mjs only.
+add_executable(colmap_web_node web.cc)
+target_link_libraries(colmap_web_node colmap_wasm)
+set_target_properties(colmap_web_node PROPERTIES OUTPUT_NAME colmap-node SUFFIX ".mjs")
+target_link_options(colmap_web_node PRIVATE -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=node
+  -sALLOW_MEMORY_GROWTH=1 ${MEMORY_FLAGS} -sSTACK_SIZE=8MB -fexceptions -sFILESYSTEM=0
+  -sEXPORTED_FUNCTIONS=${WEB_EXPORTS} -s${POINTER_SIGS}
   -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,HEAP32,HEAPU32,UTF8ToString,stringToNewUTF8)

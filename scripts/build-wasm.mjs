@@ -92,6 +92,8 @@ for (const types of new Set(["colmap.d.mts", "colmap64.d.mts", `${name}.d.mts`])
   /** A Promise in the JSPI builds. */
   _cw_map_run(seed: number): number | Promise<number>;
   _cw_res_camera(): number;
+  /** Per input index: focal length, principal point, radial distortion (4 doubles). */
+  _cw_res_intrinsics(): number;
   _cw_res_poses(): number;
   _cw_res_num_points(): number;
   _cw_res_points(): number;
@@ -114,6 +116,12 @@ export default function createModule(options?: {
   positioningSolver?: (descriptor: number) => Promise<boolean>;
   /** JSPI builds: estimates the two-view geometries of the pairs at a descriptor address (native/entry/web.cc). */
   pairSolver?: (descriptor: number) => Promise<boolean>;
+  /** JSPI builds: solves the bundle adjustment problem at a descriptor address (native/entry/web.cc). */
+  baSolver?: (descriptor: number) => Promise<boolean>;
+  /** Any build: solves the bundle adjustment problem at a descriptor address before returning. */
+  baSolverSync?: (descriptor: number) => boolean;
+  /** The module's wasm bytes, in place of fetching them. */
+  wasmBinary?: ArrayBuffer | Uint8Array;
 }): Promise<ColmapModule>;
 `,
 );

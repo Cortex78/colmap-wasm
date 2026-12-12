@@ -121,6 +121,7 @@ async function map(m, s, options = []) {
   if (registered < 0) throw new Error(m.UTF8ToString(at(m._cw_error())));
   const poses = m.HEAPF64.slice(at(m._cw_res_poses()) / 8, at(m._cw_res_poses()) / 8 + 13 * s.obs.length);
   const camera = m.HEAPF64.slice(at(m._cw_res_camera()) / 8, at(m._cw_res_camera()) / 8 + 3);
+  const intrinsics = m.HEAPF64.slice(at(m._cw_res_intrinsics()) / 8, at(m._cw_res_intrinsics()) / 8 + 4 * s.obs.length);
   const points = m._cw_res_num_points();
   m._cw_map_end();
   // Relative rotations and scale-free camera distances against the truth.
@@ -140,7 +141,7 @@ async function map(m, s, options = []) {
       ratio.push(Math.hypot(...sub(est[i].C, est[j].C)) / Math.hypot(...sub(s.cams[i].C, s.cams[j].C)));
     }
   const r0 = median(ratio);
-  return { registered, points, focal: camera[0], rot: median(rot), scale: median(ratio.map((v) => Math.abs(v / r0 - 1))), poses };
+  return { registered, points, focal: camera[0], rot: median(rot), scale: median(ratio.map((v) => Math.abs(v / r0 - 1))), poses, intrinsics };
 }
 
 const bench = process.env.BENCH === "1";
@@ -193,8 +194,15 @@ for (const [label, file] of builds) {
     pairCalls++; pairTasks += n;
     return true;
   };
+  // Bundle adjustment offered to JavaScript (any build): the probe reads each problem's sizes and declines.
+  let baProblems = [];
+  const baSolverSync = (desc) => {
+    const d = m.HEAPF64.slice(Number(desc) / 8, Number(desc) / 8 + 36);
+    baProblems.push({ frames: d[0], cameras: d[1], points: d[2], obs: d[3], loss: d[5], iterations: d[7] });
+    return false;
+  };
   // Ceres prints its per-iteration progress (verbose) to stdout.
-  m = await createModule({ print: (s) => log.push(s), printErr: (s) => log.push(s), positioningSolver, pairSolver });
+  m = await createModule({ print: (s) => log.push(s), printErr: (s) => log.push(s), positioningSolver, pairSolver, baSolverSync });
   const r = rng(7);
 
   // SIFT on 640 × 480 grey blobs.
@@ -222,6 +230,22 @@ for (const [label, file] of builds) {
     ok(Math.abs(q.focal / s.f - 1) < 0.02, `${what}: focal ${q.focal.toFixed(1)} (true ${s.f})`);
     ok(q.rot < 0.5, `${what}: median relative rotation error ${q.rot.toFixed(3)} deg`);
     ok(q.scale < 0.01, `${what}: median camera distance error ${(100 * q.scale).toFixed(3)} %`);
+  }
+
+  // A SIMPLE_RADIAL camera per image, as feature_extractor makes them; then bundle adjustment
+  // offered to JavaScript and declined: the same poses as Ceres alone.
+  {
+    const q = await map(m, s, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    const focal = [], k = [];
+    for (let i = 0; i < s.obs.length; i++) if (q.poses[13 * i] === 1) { focal.push(Math.abs(q.intrinsics[4 * i] / s.f - 1)); k.push(Math.abs(q.intrinsics[4 * i + 3])); }
+    ok(q.registered === s.cams.length && Math.max(...focal) < 0.03 && Math.max(...k) < 0.05 && q.rot < 0.5,
+      `camera per image: ${q.registered} cameras, focal within ${(100 * Math.max(...focal)).toFixed(2)} %, |k| <= ${Math.max(...k).toExponential(1)}, rot ${q.rot.toFixed(3)} deg`);
+    const base = await map(m, s, []);
+    baProblems = [];
+    const probed = await map(m, s, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    const sizes = baProblems.map((p) => `${p.frames}/${p.points}/${p.obs}`).join(", ");
+    ok(baProblems.length >= 2 && probed.poses.every((v, i) => v === base.poses[i]) && probed.points === base.points,
+      `bundle adjustment offered and declined: ${baProblems.length} problems (frames/points/observations ${sizes}), the same poses`);
   }
 
   if (label.includes("jspi")) {

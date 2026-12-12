@@ -4,6 +4,7 @@
 // src/sift-matcher.ts). Single-threaded; results stay valid until the next
 // call of the same group.
 #include "colmap/controllers/global_pipeline.h"
+#include "colmap/estimators/bundle_adjustment.h"
 #include "colmap/estimators/two_view_geometry.h"
 #include "colmap/estimators/view_graph_calibration.h"
 #include "colmap/feature/extractor.h"
@@ -56,8 +57,11 @@ FeatureDescriptors g_descriptors;
 
 // --- mapping
 std::shared_ptr<Database> g_db;
-Camera g_camera;
-rig_t g_rig_id = kInvalidRigId;
+int g_width = 0, g_height = 0;
+Camera g_camera;                                   // the shared camera, once created
+rig_t g_rig_id = kInvalidRigId;                    // its rig
+std::unordered_map<image_t, Camera> g_image_camera;  // each image's camera, for verification
+std::vector<double> g_intrinsics;                  // by input index: f, cx, cy, k
 std::vector<image_t> g_image_ids;  // by input index
 std::vector<double> g_poses;       // by input index: registered, R (row-major), t
 std::vector<double> g_points;      // x, y, z, error
@@ -77,7 +81,11 @@ enum MapOption : int {
   kPositioningSolver = 7,             // 1 SPARSE_SCHUR, 2 ITERATIVE_SCHUR, 3 CGNR, 4 SPARSE_NORMAL_CHOLESKY
   kPositioningExternal = 8,           // > 0: offer the positioning problem to Module.positioningSolver (JSPI builds)
   kPairWorkers = 9,                   // > 0: offer pairwise two-view estimation to Module.pairSolver (JSPI builds)
-  kNumMapOptions = 10,
+  kBundleAdjustmentExternal = 10,     // > 0: offer bundle adjustment problems to Module.baSolver[Sync]
+  kCameraModel = 11,                  // set before cw_map_image: 0 one SIMPLE_PINHOLE camera, 1 a SIMPLE_RADIAL
+                                      // camera per image (feature_extractor's default), 2 one SIMPLE_RADIAL
+                                      // camera, 3 a SIMPLE_PINHOLE camera per image
+  kNumMapOptions = 12,
 };
 
 double g_map_options[kNumMapOptions];
@@ -229,6 +237,51 @@ TwoViewGeometry EstimateTwoView(bool calibrated, const Camera& camera1, const st
                     : EstimateTwoViewGeometry(camera1, points1, camera2, points2, matches, options);
 }
 
+// Offers a bundle adjustment problem to Module.baSolver(descriptor), suspending wasm while it
+// runs (JSPI builds), or to Module.baSolverSync(descriptor), which solves it before returning
+// (any build); 1 if it solved the problem. The descriptor (kBundleAdjustmentDescriptor
+// doubles) holds the sizes, the loss and solver options, the addresses of the arrays of
+// BundleAdjustmentProblem, then four slots the solver fills: termination, initial cost, final
+// cost, iterations.
+constexpr int kBundleAdjustmentDescriptor = 36;
+
+#ifdef COLMAP_WASM_JSPI
+EM_ASYNC_JS(int, cw_ba_js, (double* desc), {
+  const solver = Module["baSolver"] ?? Module["baSolverSync"];
+  if (!solver) return 0;
+  return (await solver(Number(desc))) ? 1 : 0;
+});
+#else
+EM_JS(int, cw_ba_js, (double* desc), {
+  const solver = Module["baSolverSync"];
+  if (!solver) return 0;
+  return solver(Number(desc)) ? 1 : 0;
+});
+#endif
+
+bool AdjustExternally(BundleAdjustmentProblem& p) {
+  const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
+  const auto num = [](size_t n) { return static_cast<double>(n); };
+  double desc[kBundleAdjustmentDescriptor] = {
+      num(p.frame_mode.size()), num(p.camera_model.size()), num(p.point_constant.size()), num(p.obs_point.size()),
+      num(p.camera_params.size()), static_cast<double>(p.loss_type), p.loss_scale,
+      static_cast<double>(p.max_num_iterations), p.function_tolerance, p.gradient_tolerance, p.parameter_tolerance,
+      static_cast<double>(p.max_num_consecutive_invalid_steps), p.initial_trust_region_radius,
+      p.max_trust_region_radius, p.min_trust_region_radius, p.min_relative_decrease, p.min_lm_diagonal,
+      p.max_lm_diagonal, p.jacobi_scaling ? 1.0 : 0.0,
+      addr(p.frames.data()), addr(p.frame_mode.data()), addr(p.frame_fixed_translation.data()),
+      addr(p.camera_model.data()), addr(p.camera_offset.data()), addr(p.camera_params.data()),
+      addr(p.camera_variable.data()), addr(p.points.data()), addr(p.point_constant.data()),
+      addr(p.obs_frame.data()), addr(p.obs_camera.data()), addr(p.obs_point.data()), addr(p.obs_xy.data()),
+      -1, 0, 0, 0};
+  if (cw_ba_js(desc) != 1) return false;
+  p.termination = static_cast<BundleAdjustmentTerminationType>(static_cast<int>(desc[32]));
+  p.initial_cost = desc[33];
+  p.final_cost = desc[34];
+  p.iterations = static_cast<int>(desc[35]);
+  return true;
+}
+
 #ifdef COLMAP_WASM_JSPI
 // Offers pairwise two-view estimation to Module.pairSolver(descriptor), which runs it in other
 // workers (each with its own instance of this module, cw_two_view) while wasm is suspended. The
@@ -334,12 +387,11 @@ EMSCRIPTEN_KEEPALIVE int cw_map_begin(int width, int height) {
   return Guard([&] {
     InitLogging();
     g_db = Database::Open(":memory:");
-    g_camera = Camera::CreateFromModelName(kInvalidCameraId, "SIMPLE_PINHOLE",
-                                           1.2 * std::max(width, height), width, height);
-    g_camera.camera_id = g_db->WriteCamera(g_camera);
-    Rig rig;
-    rig.AddRefSensor(g_camera.SensorId());
-    g_rig_id = g_db->WriteRig(rig);
+    g_width = width;
+    g_height = height;
+    g_camera = Camera();
+    g_rig_id = kInvalidRigId;
+    g_image_camera.clear();
     g_image_ids.clear();
     std::fill(std::begin(g_map_options), std::end(g_map_options), 0.0);
     return 0;
@@ -359,10 +411,23 @@ EMSCRIPTEN_KEEPALIVE int cw_map_option(int key, double value) {
 /** Adds the next image (input index = call order) with its keypoints (n × 6). */
 EMSCRIPTEN_KEEPALIVE int cw_map_image(const char* name, const float* keypoints, int n) {
   return Guard([&] {
+    // Cameras as feature_extractor makes them without EXIF: focal 1.2 × the larger side, the
+    // principal point at the centre, no distortion; one per image, or one shared.
+    const int model = static_cast<int>(g_map_options[kCameraModel]);
+    const bool per_image = model == 1 || model == 3;
+    if (per_image || g_rig_id == kInvalidRigId) {
+      g_camera = Camera::CreateFromModelName(kInvalidCameraId, model == 1 || model == 2 ? "SIMPLE_RADIAL" : "SIMPLE_PINHOLE",
+                                             1.2 * std::max(g_width, g_height), g_width, g_height);
+      g_camera.camera_id = g_db->WriteCamera(g_camera);
+      Rig rig;
+      rig.AddRefSensor(g_camera.SensorId());
+      g_rig_id = g_db->WriteRig(rig);
+    }
     Image image;
     image.SetName(name);
     image.SetCameraId(g_camera.camera_id);
     image.SetImageId(g_db->WriteImage(image));
+    g_image_camera[image.ImageId()] = g_camera;
     Frame frame;
     frame.SetRigId(g_rig_id);
     frame.AddDataId(image.DataId());
@@ -424,8 +489,8 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
           if (matches.size() < static_cast<size_t>(geometry.min_num_inliers)) continue;
           const auto [id1, id2] = PairIdToImagePair(pair_id);
           TwoViewEstimationTask task;
-          task.camera1 = &g_camera;
-          task.camera2 = &g_camera;
+          task.camera1 = &g_image_camera.at(id1);
+          task.camera2 = &g_image_camera.at(id2);
           task.points1 = &points.at(id1);
           task.points2 = &points.at(id2);
           task.matches = matches;
@@ -448,7 +513,8 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
         if (matches.size() < static_cast<size_t>(geometry.min_num_inliers)) {
           tvg.config = TwoViewGeometry::DEGENERATE;
         } else {
-          tvg = EstimateTwoViewGeometry(g_camera, points.at(id1), g_camera, points.at(id2), matches, geometry);
+          tvg = EstimateTwoViewGeometry(g_image_camera.at(id1), points.at(id1), g_image_camera.at(id2),
+                                        points.at(id2), matches, geometry);
         }
         tvgs[k] = std::move(tvg);
       };
@@ -501,6 +567,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
 #ifdef COLMAP_WASM_JSPI
     if (g_map_options[kPositioningExternal] > 0) options.mapper.global_positioning.external_solver = PositionExternally;
 #endif
+    if (g_map_options[kBundleAdjustmentExternal] > 0) options.mapper.bundle_adjustment.external_solver = AdjustExternally;
     FLAGS_v = g_map_options[kVerbose] > 0 ? 2 : 0;
     const auto set = [](MapOption key, int* field) {
       if (g_map_options[key] > 0) *field = static_cast<int>(g_map_options[key]);
@@ -514,6 +581,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     std::fprintf(stderr, "[colmap] global mapper in %.1f s\n", timer.ElapsedSeconds());
 
     g_poses.assign(g_image_ids.size() * 13, 0);
+    g_intrinsics.assign(g_image_ids.size() * 4, 0);
     g_points.clear();
     g_tracks.clear();
     if (manager->Size() == 0) return 0;
@@ -527,6 +595,14 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     int registered = 0;
     for (const image_t id : rec->RegImageIds()) {
       const Image& image = rec->Image(id);
+      {
+        const Camera& c = *image.CameraPtr();
+        double* k = &g_intrinsics[4 * index.at(id)];
+        k[0] = c.MeanFocalLength();
+        k[1] = c.PrincipalPointX();
+        k[2] = c.PrincipalPointY();
+        k[3] = c.model_id == SimpleRadialCameraModel::model_id ? c.params[3] : 0.0;
+      }
       const Rigid3d pose = image.CamFromWorld();
       const Eigen::Matrix3d R = pose.rotation().toRotationMatrix();
       double* out = &g_poses[13 * index.at(id)];
@@ -579,6 +655,8 @@ EMSCRIPTEN_KEEPALIVE int cw_two_view_sizes(int which) {
 }
 
 EMSCRIPTEN_KEEPALIVE const double* cw_res_camera() { return g_camera_params; }
+/** Per input index: focal length, principal point, radial distortion k (0 for SIMPLE_PINHOLE); zeros if unregistered. */
+EMSCRIPTEN_KEEPALIVE const double* cw_res_intrinsics() { return g_intrinsics.data(); }
 EMSCRIPTEN_KEEPALIVE const double* cw_res_poses() { return g_poses.data(); }
 EMSCRIPTEN_KEEPALIVE int cw_res_num_points() { return static_cast<int>(g_points.size() / 4); }
 EMSCRIPTEN_KEEPALIVE const double* cw_res_points() { return g_points.data(); }
@@ -588,7 +666,9 @@ EMSCRIPTEN_KEEPALIVE const int32_t* cw_res_tracks() { return g_tracks.data(); }
 /** Frees the database and results. */
 EMSCRIPTEN_KEEPALIVE void cw_map_end() {
   g_db.reset();
+  g_image_camera.clear();
   std::vector<double>().swap(g_poses);
+  std::vector<double>().swap(g_intrinsics);
   std::vector<double>().swap(g_points);
   std::vector<int32_t>().swap(g_tracks);
 }

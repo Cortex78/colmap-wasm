@@ -161,6 +161,12 @@ export interface MapOptions {
   verbose?: boolean;
   /** `-jspi` builds: offer global positioning to the worker's external solver (see worker-jspi.ts). */
   externalPositioning?: boolean;
+  /**
+   * External solver on WebGPU: factorise the centre systems on the GPU in double-float ("gpu", the
+   * default), on the CPU in f64 ("cpu"), or on the GPU with every system also solved on the CPU and
+   * compared ("check", slow; for tests).
+   */
+  centreSolve?: "gpu" | "cpu" | "check";
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -192,7 +198,7 @@ export async function reconstruct(
   const mapOptions = [
     options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations,
     options.positioningOrdering ? 1 : 0, options.verbose ? 1 : 0, options.threads, solver,
-    options.externalPositioning ? 1 : 0,
+    options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
   ].map((v) => v ?? 0);
   let r: MapMessage;
   try {
@@ -270,10 +276,10 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning } = options;
+  const { seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations, variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve } = options;
   const reconstruction = await reconstruct(names, features, matches, {
     seed, memory64, maxTracks, tracksPerView, positioningIterations, bundleIterations,
-    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, onLog: options.onLog, signal,
+    variant, threads, positioningSolver, positioningOrdering, verbose, externalPositioning, centreSolve, onLog: options.onLog, signal,
   });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };

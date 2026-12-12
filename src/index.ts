@@ -9,3 +9,5 @@ export type * from "./types.ts";
 export { readProblem, writeSolution, positioningCost, solvePositioningCpu } from "./positioning.ts";
 export type { PositioningProblem, SolveSummary } from "./positioning.ts";
 export { solvePositioningGpu } from "./positioning-gpu.ts";
+export { createCentreSolver, checkFloatPairs } from "./centre-solve-gpu.ts";
+export type { CentreSolver } from "./centre-solve-gpu.ts";

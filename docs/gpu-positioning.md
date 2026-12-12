@@ -48,8 +48,23 @@ These are Ceres' steps; only the order of the sums differs. On the GPU, `S` is a
 | Residuals, weights, cost | per observation (1.3 M, about 2.5 M) | GPU, one thread per observation |
 | Scale elimination, point and centre blocks | per observation, reduced per point and per centre | GPU |
 | Point elimination into `S` | sum over tracks of length squared | GPU, accumulated per centre pair |
-| Centre solve | dense, 555 and 837 unknowns | CPU, double precision Cholesky; GPU if it costs more than the rest |
+| Centre solve | dense, 555 and 837 unknowns | GPU, blocked Cholesky in double-float; CPU in double precision as the fallback |
 | Back-substitution, candidate cost, line search | per point and per observation | GPU |
+
+## The centre solve on the GPU (`src/centre-solve-gpu.ts`)
+
+Precision. The centre system is factorised and solved in double-float arithmetic: a value is a pair of f32, `hi + lo` with `|lo| <= ulp(hi) / 2`, which carries about 48 significand bits against 53 for f64. Single precision with iterative refinement was the first design and was set aside: refinement converges only while `cond(S) * u < 1`, with `u = 6e-8` in f32, and the centre system is near singular in translation (the damping and the penalty below are all that hold it), so its condition number reaches 1e7 and more as the trust region grows. In double-float the whole factorisation is backward stable at the level of f64 and nothing needs refining; the cost is about twenty f32 operations per multiply-add, small at these sizes (`n^3 / 3`, 2e8 multiply-adds for Kitchen).
+
+Error-free transformations. Two-sum (Knuth, six operations) and two-product, either through `fma` (exact when the compiler emits a fused multiply-add) or through Dekker's splitting by `4097` (exact when the compiler does not contract `a * b + c`). Both hold only if the shader compiler neither reassociates nor contracts float expressions, which WGSL does not promise and which a backend (DXC on D3D12, Metal, SPIR-V drivers) could break. `checkFloatPairs` therefore tests both product forms and two-sum on 4096 random pairs spread over forty binades on the device in use, and `createCentreSolver` takes the first exact product form, or refuses the device, in which case the solver factorises on the CPU as before.
+
+Kernels, blocked right-looking Cholesky with 32 by 32 blocks, in one compute pass:
+
+- `prepare`: the trace of `S` and the translation penalty `mu = 1e-6 * trace / n`.
+- `load`: the lower triangle of the symmetric part, formed exactly (`two-sum` of `S[r][c]` and `S[c][r]`, then halved), plus `mu w_r w_c / |w|^2` on entries of the same axis, `w = 1 / sigma_c`.
+- per block column: `potrf` factorises the diagonal block in workgroup memory (one workgroup); `trsm` solves each row below it against the block (one thread per row); `syrk` subtracts the block column's outer product from the trailing lower triangle in 16 by 16 tiles.
+- `solve`: forward and back substitution in one workgroup; `finish`: the solution in f32 and the centre step `-sigma_c y_c`, 4 values per centre.
+
+A pivot that is not positive sets a flag. Assembly, factorisation, substitution and the back-substitution of points and scales with the model cost and slope go in one submission per iteration, with one readback: the model partials, the flag and the centre step (for the minimum step test of the line search). When the flag is set, that iteration reads `S` back and factorises it on the CPU in f64; when that fails too, the trust region shrinks as in Ceres. The option `centreSolve: "check"` solves every system both ways and reports the largest relative difference of the solutions.
 
 ## Integration with the wasm module
 

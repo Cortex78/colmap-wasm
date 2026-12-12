@@ -1,5 +1,5 @@
 diff --git a/src/colmap/estimators/global_positioning.cc b/src/colmap/estimators/global_positioning.cc
-index dac8674f..46e12e21 100644
+index dac8674..2f6d3cb 100644
 --- a/src/colmap/estimators/global_positioning.cc
 +++ b/src/colmap/estimators/global_positioning.cc
 @@ -7,6 +7,9 @@
@@ -12,19 +12,28 @@ index dac8674f..46e12e21 100644
  namespace colmap {
  namespace {
  
-@@ -56,6 +59,11 @@ bool GlobalPositioner::Solve(const PoseGraph& pose_graph,
-   // constant if desired
-   ParameterizeVariables(reconstruction);
+@@ -45,8 +48,19 @@ bool GlobalPositioner::Solve(const PoseGraph& pose_graph,
+   // Also, convert the camera pose translation to be the camera center.
+   InitializeRandomPositions(pose_graph, reconstruction);
  
-+  if (options_.external_solver && !has_rig_terms_ && SolveExternally()) {
-+    ConvertBackResults(reconstruction);
-+    return true;
+-  // Add the point to camera constraints to the problem.
++  // Add the point to camera constraints to the problem. When an external solver
++  // can take the problem, they are only recorded: Ceres' problem is built from
++  // the record if the solver declines.
++  record_only_ = CanSolveExternally(reconstruction);
+   AddPointToCameraConstraints(reconstruction);
++  if (record_only_) {
++    record_only_ = false;
++    if (SolveExternally()) {
++      ConvertBackResults(reconstruction);
++      return true;
++    }
++    AddRecordedObservations();
 +  }
-+
-   LOG(INFO) << "Solving the global positioner problem";
  
-   ceres::Solver::Summary summary;
-@@ -83,6 +91,8 @@ void GlobalPositioner::SetupProblem(const PoseGraph& pose_graph,
+   if (options_.use_parameter_block_ordering) {
+     AddCamerasAndPointsToParameterGroups(reconstruction);
+@@ -83,6 +97,8 @@ void GlobalPositioner::SetupProblem(const PoseGraph& pose_graph,
  
    // Clear temporary storage from previous runs.
    frame_centers_.clear();
@@ -33,10 +42,28 @@ index dac8674f..46e12e21 100644
    cams_in_rig_.clear();
  
    // Allocate enough memory for the scales. One for each residual.
-@@ -220,8 +230,15 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
-                                  frame_centers_[image.FrameId()].data(),
-                                  point3D.xyz.data(),
-                                  &scale);
+@@ -212,16 +228,25 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
+ 
+     // If the image is not part of a camera rig, use the standard BATA error
+     if (image.IsRefInFrame()) {
+-      ceres::CostFunction* cost_function =
+-          BATAPairwiseDirectionCostFunctor::Create(cam_from_point3D_dir);
+-
+-      problem_->AddResidualBlock(cost_function,
+-                                 loss_function,
+-                                 frame_centers_[image.FrameId()].data(),
+-                                 point3D.xyz.data(),
+-                                 &scale);
++      if (!record_only_) {
++        ceres::CostFunction* cost_function =
++            BATAPairwiseDirectionCostFunctor::Create(cam_from_point3D_dir);
++
++        problem_->AddResidualBlock(cost_function,
++                                   loss_function,
++                                   frame_centers_[image.FrameId()].data(),
++                                   point3D.xyz.data(),
++                                   &scale);
++      }
 +      external_observations_.push_back(
 +          {frame_centers_[image.FrameId()].data(),
 +           point3D.xyz.data(),
@@ -49,7 +76,42 @@ index dac8674f..46e12e21 100644
  
        const rig_t rig_id = image.FramePtr()->RigId();
        Rig& rig = reconstruction.Rig(rig_id);
-@@ -416,7 +433,57 @@ void GlobalPositioner::ParameterizeVariables(Reconstruction& reconstruction) {
+@@ -268,7 +293,33 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
+       }
+     }
+ 
+-    problem_->SetParameterLowerBound(&scale, 0, 1e-5);
++    if (!record_only_) problem_->SetParameterLowerBound(&scale, 0, 1e-5);
++  }
++}
++
++bool GlobalPositioner::CanSolveExternally(
++    const Reconstruction& reconstruction) const {
++  if (!options_.external_solver || !options_.optimize_positions ||
++      !options_.optimize_points || !options_.optimize_scales) {
++    return false;
++  }
++  // Rig terms have no external form.
++  for (const auto& [image_id, image] : reconstruction.Images()) {
++    if (image.HasPose() && !image.IsRefInFrame()) return false;
++  }
++  return true;
++}
++
++void GlobalPositioner::AddRecordedObservations() {
++  for (const ExternalObservation& obs : external_observations_) {
++    problem_->AddResidualBlock(
++        BATAPairwiseDirectionCostFunctor::Create(obs.dir),
++        obs.weight == 1.0 ? loss_function_ptcam_calibrated_.get()
++                          : loss_function_ptcam_uncalibrated_.get(),
++        obs.center,
++        obs.point,
++        obs.scale);
++    problem_->SetParameterLowerBound(obs.scale, 0, 1e-5);
+   }
+ }
+ 
+@@ -416,7 +467,57 @@ void GlobalPositioner::ParameterizeVariables(Reconstruction& reconstruction) {
    // Do not use iterative solvers, for its suboptimal performance.
    // TODO: Investigate whether the direct solver should be chosen
    // adaptively based on problem scale.
@@ -109,7 +171,7 @@ index dac8674f..46e12e21 100644
  
  void GlobalPositioner::ConvertBackResults(Reconstruction& reconstruction) {
 diff --git a/src/colmap/estimators/global_positioning.h b/src/colmap/estimators/global_positioning.h
-index 29deba6f..cb7e4afd 100644
+index 29deba6..0333b16 100644
 --- a/src/colmap/estimators/global_positioning.h
 +++ b/src/colmap/estimators/global_positioning.h
 @@ -4,12 +4,32 @@
@@ -168,7 +230,7 @@ index 29deba6f..cb7e4afd 100644
    // The options for the solver
    ceres::Solver::Options solver_options;
  
-@@ -107,6 +136,20 @@ class GlobalPositioner {
+@@ -107,6 +136,27 @@ class GlobalPositioner {
    // Auxiliary scale variables.
    std::vector<double> scales_;
  
@@ -185,12 +247,19 @@ index 29deba6f..cb7e4afd 100644
 +
 +  // Hands the problem to options_.external_solver; true if it solved it.
 +  bool SolveExternally();
++  // Whether the external solver can take the problem (it is set, everything is
++  // optimised and no image is in a rig).
++  bool CanSolveExternally(const Reconstruction& reconstruction) const;
++  // Adds the recorded observations to Ceres' problem, as AddPoint3DToProblem would.
++  void AddRecordedObservations();
++  // Record observations without adding them to Ceres' problem.
++  bool record_only_ = false;
 +
    // Temporary storage for frame centers (world coordinates) during
    // optimization. This allows keeping RigFromWorld().translation() in
    // cam_from_world convention.
 diff --git a/src/colmap/sfm/global_mapper.cc b/src/colmap/sfm/global_mapper.cc
-index db8ecbee..014eea0a 100644
+index db8ecbe..014eea0 100644
 --- a/src/colmap/sfm/global_mapper.cc
 +++ b/src/colmap/sfm/global_mapper.cc
 @@ -79,7 +79,7 @@ GlobalPositionerOptions GlobalMapperOptions::GlobalPositioning() const {
@@ -203,7 +272,7 @@ index db8ecbee..014eea0a 100644
    return opts;
  }
 diff --git a/src/colmap/sfm/global_mapper.h b/src/colmap/sfm/global_mapper.h
-index 4179a281..4475130c 100644
+index 4179a28..4475130 100644
 --- a/src/colmap/sfm/global_mapper.h
 +++ b/src/colmap/sfm/global_mapper.h
 @@ -76,6 +76,10 @@ struct GlobalMapperOptions {

@@ -1,8 +1,10 @@
 // Global positioning on WebGPU: the steps of solvePositioningCpu (src/positioning.ts) with the
 // per-observation, per-point, per-centre and per-centre-pair work in compute shaders (single
-// precision) and the dense centre system factorised on the CPU in double precision.
+// precision) and the dense centre system factorised in double-float on the GPU (src/centre-solve-gpu.ts),
+// in the same submission as the assembly; the CPU factorisation in f64 is the fallback.
 // Specification: docs/gpu-positioning.md.
 
+import { createCentreSolver, type CentreSolver } from "./centre-solve-gpu.ts";
 import { armijo, type PositioningProblem, type SolveSummary } from "./positioning.ts";
 
 const WGSL = /* wgsl */ `
@@ -379,6 +381,10 @@ export interface GpuSolveOptions {
   log?: (line: string) => void;
   /** Called after the first assembly with the centre system and its right-hand side, for checks. */
   debug?: (S: Float64Array, gc: Float64Array) => void;
+  /** Where the centre system is factorised: on the GPU in double-float (default), or on the CPU in f64. */
+  centreSolve?: "gpu" | "cpu";
+  /** Also solve each centre system on the CPU and record the largest relative difference of the solutions. */
+  check?: boolean;
 }
 
 /** The solver of solvePositioningCpu with its heavy stages on `device`; writes the solution into `p`. */
@@ -458,8 +464,7 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   pu.set([nc, np, no, st.npairs]); pi[4] = fixed; pu.set([offPts, offScales, nState], 5);
   pf[8] = p.lossScale; pf[9] = p.lossScale * p.lossScale; pf[10] = lb;
   const setParams = (invRadius: number, alpha: number) => { pf[11] = invRadius; pf[12] = alpha; device.queue.writeBuffer(B.params, 0, params); };
-  const run = (steps: [GPUComputePipeline, number, number?][]) => {
-    const enc = device.createCommandEncoder();
+  const run = (steps: [GPUComputePipeline, number, number?][], enc = device.createCommandEncoder()) => {
     for (const [pl, x, y] of steps) {
       const pass = enc.beginComputePass();
       pass.setPipeline(pl);
@@ -504,6 +509,45 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
   setParams(0, 0);
   const scal = await readback(run([[P.obs[0], wgObs], [P.point[0], wgPts], [P.cam[0], nc]]), B.scal, 4 * nc);
   const sigC = Float64Array.from(scal.subarray(0, nc));
+  let solver: CentreSolver | null = null;
+  if (o.centreSolve !== "cpu") {
+    try {
+      solver = await createCentreSolver(device, n, B.sMat, B.camOut, scal.slice(0, nc), { stride: 12, offset: 9 }, { yc: B.yc, step: B.step });
+    } catch (e) {
+      o.log?.(`GPU centre solve unavailable (${e instanceof Error ? e.message : String(e)}); factorising on the CPU`);
+    }
+  }
+  // One readback buffer for several sources: the model partials, the solver's status and the centre step.
+  const readMany = async (enc: GPUCommandEncoder, parts: [GPUBuffer, number][]) => {
+    const total = parts.reduce((a, [, b]) => a + b, 0);
+    const rb = device.createBuffer({ size: total, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    let at = 0;
+    for (const [src, bytes] of parts) { enc.copyBufferToBuffer(src, 0, rb, at, bytes); at += bytes; }
+    device.queue.submit([enc.finish()]);
+    await rb.mapAsync(GPUMapMode.READ);
+    const all = new Float32Array(rb.getMappedRange().slice(0));
+    rb.unmap(); rb.destroy();
+    at = 0;
+    return parts.map(([, bytes]) => { const v = all.subarray(at / 4, (at + bytes) / 4); at += bytes; return v; });
+  };
+  // The centre system on the CPU in f64 (the reference, and the fallback when a GPU pivot fails).
+  const cpuCentre = async () => {
+    const S = await readback(device.createCommandEncoder(), B.sMat, 4 * n * n);
+    const camOut = await readback(device.createCommandEncoder(), B.camOut, 48 * nc);
+    let tr = 0;
+    for (let r = 0; r < n; r++) { for (let c = 0; c <= r; c++) Sd[r * n + c] = 0.5 * (S[r * n + c] + S[c * n + r]); tr += Sd[r * n + r]; }
+    const gc = new Float64Array(n);
+    for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) gc[3 * i + e] = camOut[12 * i + 9 + e];
+    if (iterations === 1 && o.debug) {
+      const full = new Float64Array(n * n);
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) full[r * n + c] = S[r * n + c];
+      o.debug(full, gc);
+    }
+    const ok = cholesky(Sd, n, 1e-6 * tr / n, sigC);
+    if (ok) solveCholesky(Sd, n, gc, ycd);
+    return ok;
+  };
+  let fallbacks = 0, checked = 0, checkMax = 0, tLine = 0;
 
   let radius = 1e4, decreaseFactor = 2, reuseDiagonal = false, oneSuccess = false;
   let iterations = 0, successful = 0, termination = "NO_CONVERGENCE (maximum iterations)";
@@ -518,32 +562,41 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       if (!reuseDiagonal) steps.push([P.obs[1], wgObs], [P.point[1], wgPts], [P.cam[1], nc]);
       reuseDiagonal = true;
       steps.push([P.obs[2], wgObs], [P.point[2], wgPts], [P.cam[2], nc], [P.pair, ...pairDispatch]);
-      const enc = run(steps);
-      const S = await readback(enc, B.sMat, 4 * n * n);
-      const camOut = await readback(device.createCommandEncoder(), B.camOut, 48 * nc);
-      const tc = performance.now();
-      tAssemble += tc - ta;
-      // Symmetric part. The system is singular in translation but for the damping, and single-precision
-      // assembly can leave those directions slightly indefinite, so they get a small penalty, which changes
-      // no residual: the step's translation is free.
-      let tr = 0;
-      for (let r = 0; r < n; r++) { for (let c = 0; c <= r; c++) Sd[r * n + c] = 0.5 * (S[r * n + c] + S[c * n + r]); tr += Sd[r * n + r]; }
-      const gc = new Float64Array(n);
-      for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) gc[3 * i + e] = camOut[12 * i + 9 + e];
-      if (iterations === 1 && o.debug) {
-        const full = new Float64Array(n * n);
-        for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) full[r * n + c] = S[r * n + c];
-        o.debug(full, gc);
+      let enc = run(steps);
+      let mr: Float32Array, stepNow: Float32Array;
+      let gpuOk = false;
+      if (solver) {
+        solver.encode(enc, 1e-6);
+        run([[P.backPoint, wgPts], [P.backObs, wgObs]], enc);
+        const [m, inf, stp] = await readMany(enc, [[B.partials, 16 * wgObs], [solver.info, 16], [B.step, 16 * nc]]);
+        mr = m; stepNow = stp;
+        gpuOk = !(inf[0] > 0);
+        if (!gpuOk) fallbacks++;
+        tAssemble += performance.now() - ta;
+        if (gpuOk && o.check && (await cpuCentre())) {
+          // The double-float solution (hi, lo) against the f64 one.
+          const yg = await readback(device.createCommandEncoder(), solver.y, 8 * n);
+          let dn = 0, xn = 0;
+          for (let i = 0; i < n; i++) { dn = Math.max(dn, Math.abs(yg[2 * i] + yg[2 * i + 1] - ycd[i])); xn = Math.max(xn, Math.abs(ycd[i])); }
+          checkMax = Math.max(checkMax, dn / xn); checked++;
+        }
+      } else {
+        device.queue.submit([enc.finish()]);
+        mr = new Float32Array(0); stepNow = stepC;
       }
-      const ok = cholesky(Sd, n, 1e-6 * tr / n, sigC);
-      if (ok) solveCholesky(Sd, n, gc, ycd);
-      tChol += performance.now() - tc;
-      if (!ok) { radius /= decreaseFactor; decreaseFactor *= 2; continue; }
-      for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) { stepC[4 * i + e] = -sigC[i] * ycd[3 * i + e]; ycf[3 * i + e] = ycd[3 * i + e]; }
-      device.queue.writeBuffer(B.yc, 0, ycf);
-      device.queue.writeBuffer(B.step, 0, stepC);
-      setParams(1 / radius, 0);
-      const mr = await readback(run([[P.backPoint, wgPts], [P.backObs, wgObs]]), B.partials, 16 * wgObs);
+      if (!gpuOk) {
+        const tc = performance.now();
+        if (!solver) tAssemble += tc - ta;
+        const ok = await cpuCentre();
+        tChol += performance.now() - tc;
+        if (!ok) { radius /= decreaseFactor; decreaseFactor *= 2; continue; }
+        for (let i = 0; i < nc; i++) for (let e = 0; e < 3; e++) { stepC[4 * i + e] = -sigC[i] * ycd[3 * i + e]; ycf[3 * i + e] = ycd[3 * i + e]; }
+        device.queue.writeBuffer(B.yc, 0, ycf);
+        device.queue.writeBuffer(B.step, 0, stepC);
+        setParams(1 / radius, 0);
+        mr = await readback(run([[P.backPoint, wgPts], [P.backObs, wgObs]]), B.partials, 16 * wgObs);
+        stepNow = stepC;
+      }
       const [model, slope0] = sumPartials(mr, wgObs);
       if (!(model > 0)) {
         radius /= decreaseFactor; decreaseFactor *= 2;
@@ -552,8 +605,10 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
       }
       // Ceres' projected Armijo search; the minimum-step test uses the largest centre step.
       let dirMax = 0;
-      for (let e = 0; e < stepC.length; e++) dirMax = Math.max(dirMax, Math.abs(stepC[e]));
+      for (let e = 0; e < 4 * nc; e++) dirMax = Math.max(dirMax, Math.abs(stepNow[e]));
+      const tl = performance.now();
       const ls = await armijo(cost, slope0, dirMax, (a) => sample(a, false));
+      tLine += performance.now() - tl;
       const step = ls.step, f = ls.f;
       if (oneSuccess) {
         const nn = await norms(step, false);
@@ -578,10 +633,15 @@ export async function solvePositioningGpu(p: PositioningProblem, device: GPUDevi
     for (let k = 0; k < no; k++) p.scales[k] = fin[offScales + k];
   } finally {
     made.forEach((b) => b.destroy());
+    solver?.destroy();
   }
+  if (solver) o.log?.(`GPU centre solve: ${iterations} systems of ${n}, ${fallbacks} CPU fallbacks` +
+    (o.check ? `, ${checked} checked against f64, largest relative difference ${checkMax.toExponential(2)}` : "") +
+    `; line search ${(tLine / 1000).toFixed(1)} s`);
   return {
     initialCost, finalCost: cost, iterations, successful, termination,
     seconds: { total: (performance.now() - t0) / 1000, schur: tAssemble / 1000, cholesky: tChol / 1000 },
+    gpuCentreSolve: !!solver, fallbacks, ...(o.check ? { checkMax } : {}),
   };
 }
 

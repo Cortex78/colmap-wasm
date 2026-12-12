@@ -135,6 +135,7 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
       }
     }
     (req.options ?? []).forEach((v, key) => check(m, m._cw_map_option(key, v)));
+    positioningMode = req.options?.[8] ?? 0;
     // A Promise in the JSPI builds, which can wait on an external positioning solver.
     const registered = check(m, await m._cw_map_run(req.seed));
     post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
@@ -153,8 +154,14 @@ async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>
   }
 }
 
-/** Solves the positioning problem at a descriptor address (native/entry/web.cc); false declines. */
-export type PositioningSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void) => Promise<boolean>;
+/**
+ * Solves the positioning problem at a descriptor address (native/entry/web.cc); false declines.
+ * `mode` is the request's external positioning option (1: centre systems on the GPU, 2: on the
+ * CPU, 3: on the GPU, each also solved on the CPU and compared).
+ */
+export type PositioningSolver = (m: ColmapModule, descriptor: number, log: (line: string) => void, mode: number) => Promise<boolean>;
+
+let positioningMode = 0;
 
 /**
  * Serves requests on this worker with the given build of COLMAP; on the JSPI builds,
@@ -166,7 +173,7 @@ export function serve(createModule: CreateModule, positioningSolver?: Positionin
     positioningSolver:
       positioningSolver &&
       (async (descriptor: number) =>
-        instance ? positioningSolver(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text })) : false),
+        instance ? positioningSolver(instance, descriptor, (text) => forwardLogs && post({ kind: "log", text }), positioningMode) : false),
     print: (s) => forwardLogs && post({ kind: "log", text: s }),
     // glog lines: "I20261019 07:45:00.123 1 file.cc:123] text"
     printErr: (s) => forwardLogs && post({ kind: "log", text: s.replace(/^[IWEF]\d{8} [\d:.]+\s+\d+ [^\]]+\] /, "") }),

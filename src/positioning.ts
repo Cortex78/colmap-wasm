@@ -163,6 +163,10 @@ export interface SolveSummary {
   successful: number;
   termination: string;
   seconds: { total: number; schur: number; cholesky: number };
+  /** GPU solver only: whether the centre systems were factorised on the GPU, CPU fallbacks, largest checked difference. */
+  gpuCentreSolve?: boolean;
+  fallbacks?: number;
+  checkMax?: number;
 }
 
 /**

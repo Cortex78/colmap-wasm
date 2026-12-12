@@ -20,20 +20,22 @@ function gpuDevice(): Promise<GPUDevice | null> {
 
 const describe = (r: SolveSummary) =>
   `cost ${r.initialCost.toExponential(6)} -> ${r.finalCost.toExponential(6)}, ${r.iterations} iterations ` +
-  `(${r.successful} successful), ${r.termination}, ${r.seconds.total.toFixed(1)} s (assembly ${r.seconds.schur.toFixed(1)} s, ` +
-  `centre solve ${r.seconds.cholesky.toFixed(1)} s)`;
+  `(${r.successful} successful), ${r.termination}, ${r.seconds.total.toFixed(1)} s (` +
+  (r.gpuCentreSolve ? `assembly and centre solve on the GPU ${r.seconds.schur.toFixed(1)} s, ${r.fallbacks} CPU fallbacks, ` +
+    `CPU centre solve ${r.seconds.cholesky.toFixed(1)} s)` :
+  `assembly ${r.seconds.schur.toFixed(1)} s, centre solve ${r.seconds.cholesky.toFixed(1)} s)`);
 
 /**
  * Reads the problem from the module, solves it and writes the solution back. Declines (false)
  * if no solve succeeds, so that Ceres takes over.
  */
-export async function solveInWorker(m: Heap, descriptor: number, log: (line: string) => void): Promise<boolean> {
+export async function solveInWorker(m: Heap, descriptor: number, log: (line: string) => void, mode = 1): Promise<boolean> {
   const p = readProblem(m, descriptor);
   log(`external positioning: ${p.centers.length / 3} centres, ${p.points.length / 3} points, ${p.scales.length} observations`);
   const dev = await gpuDevice();
   if (dev) {
     try {
-      const r = await solvePositioningGpu(p, dev, { log });
+      const r = await solvePositioningGpu(p, dev, { log, centreSolve: mode === 2 ? "cpu" : "gpu", check: mode === 3 });
       log(`external positioning on WebGPU: ${describe(r)}`);
       if (Number.isFinite(r.finalCost)) { writeSolution(m, descriptor, p); return true; }
     } catch (e) {

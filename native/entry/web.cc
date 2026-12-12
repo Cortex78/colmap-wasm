@@ -19,6 +19,7 @@
 #include <emscripten/emscripten.h>
 
 #include <algorithm>
+#include <thread>
 #include <cstdio>
 #include <iterator>
 #include <unordered_map>
@@ -77,13 +78,18 @@ enum MapOption : int {
   kNumMapOptions = 8,
 };
 
-#ifdef __EMSCRIPTEN_PTHREADS__
-constexpr int kDefaultThreads = -1;  // all cores
-#else
-constexpr int kDefaultThreads = 1;
-#endif
 double g_map_options[kNumMapOptions];
-int Threads() { return g_map_options[kNumThreads] > 0 ? static_cast<int>(g_map_options[kNumThreads]) : kDefaultThreads; }
+// Threads: the cw_map_option value, else the cores up to 16 (the worker pool is sized for
+// 16; Garden maps no faster on 32 than on 16), else 1 without pthreads.
+int Threads() {
+#ifdef __EMSCRIPTEN_PTHREADS__
+  const int cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  const int fallback = std::min(16, cores);
+#else
+  const int fallback = 1;
+#endif
+  return g_map_options[kNumThreads] > 0 ? static_cast<int>(g_map_options[kNumThreads]) : fallback;
+}
 
 }  // namespace
 

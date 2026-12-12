@@ -18,13 +18,18 @@ if(COLMAP_WASM64)
 else()
   set(MEMORY_FLAGS -sMAXIMUM_MEMORY=4GB)
 endif()
-# pthreads: a pool of workers sized to the machine, created when the module loads
-# (a worker cannot start a new one while the thread that asked for it blocks), and
-# mimalloc, which does not take a global lock on every allocation.
+# pthreads: a pool of workers created when the module loads (a worker cannot start a
+# new one while the thread that asked for it blocks), enough for COLMAP's thread pool
+# plus one Ceres context at up to 16 threads (web.cc's default). wasm64 uses mimalloc,
+# which takes no global lock per allocation; in wasm32 its per-thread heaps exhaust the
+# 4 GB address space, so wasm32 keeps dlmalloc.
 option(COLMAP_THREADS "Build with pthreads" OFF)
 if(COLMAP_THREADS)
-  list(APPEND MEMORY_FLAGS -pthread "-sPTHREAD_POOL_SIZE=Math.min(64,2*navigator.hardwareConcurrency+2)"
-       -sDEFAULT_PTHREAD_STACK_SIZE=2MB -sMALLOC=mimalloc)
+  list(APPEND MEMORY_FLAGS -pthread "-sPTHREAD_POOL_SIZE=2*Math.min(16,navigator.hardwareConcurrency)+2"
+       -sDEFAULT_PTHREAD_STACK_SIZE=2MB)
+  if(COLMAP_WASM64)
+    list(APPEND MEMORY_FLAGS -sMALLOC=mimalloc)
+  endif()
 endif()
 # Exports that take or return pointers: in wasm64 these convert BigInt <-> Number,
 # in wasm32 pointer results above 2 GB come back unsigned.

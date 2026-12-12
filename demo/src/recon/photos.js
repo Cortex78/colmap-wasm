@@ -17,7 +17,9 @@
 // opposite sides of the truck pair up, and eleven cameras came out turned by 179 degrees. verify 'all' is COLMAP's
 // exhaustive run.
 
-import { extractFeatures, reconstruct, SiftMatcher, toColmapBinary, exhaustivePairs, sequentialPairs, supportsMemory64, supportsThreads, supportsJSPI } from '../../vendor/colmap-wasm/dist/index.js';
+import { extractFeatures, reconstruct, SiftMatcher, toColmapBinary, exhaustivePairs, sequentialPairs, supportsMemory64, supportsThreads, supportsJSPI,
+  undistortCamera, undistortImage, undistortPoint } from '../../vendor/colmap-wasm/dist/index.js';
+import { decodeImage } from '../data/decode.js';
 
 export { supportsMemory64, supportsThreads };
 
@@ -164,6 +166,7 @@ function strongest(f, n) {
  *   positioningSolver?: 'sparse_schur' | 'iterative_schur' | 'cgnr' | 'sparse_normal_cholesky' | null,
  *   positioningOrdering?: boolean, verbose?: boolean, positioning?: 'auto' | 'gpu' | 'wasm',
  *   centreSolve?: 'gpu' | 'cpu' | 'check', pairWorkers?: number | 'auto', bundleAdjustment?: 'auto' | 'gpu' | 'cpu' | 'check' | 'wasm',
+ *   cameraModel?: 'simple_pinhole' | 'simple_radial_per_image' | 'simple_radial' | 'simple_pinhole_per_image',
  *   workers?: number, seed?: number,
  *   signal?: AbortSignal | null, onProgress?: (p: {stage: 'features' | 'matching' | 'mapping', done: number, total: number}) => void,
  *   onLog?: (line: string) => void}} [o]  verify 'auto': 'all' up to 300 pairs (25 photos exhaustive), else 'neighbours'
@@ -171,7 +174,7 @@ function strongest(f, n) {
  */
 export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive', verify = 'auto', partners = 8, retrieval = 'auto', siftSize = null, maxFeatures = null, memory64 = 'auto', maxTracks = null, variant = 'auto', threads = null,
   positioningSolver = 'iterative_schur', positioningOrdering = false, verbose = false, positioning = 'auto', centreSolve = 'gpu', pairWorkers = 'auto',
-  bundleAdjustment = 'auto', features: given = null, workers = null, seed = 0, signal = null,
+  bundleAdjustment = 'auto', cameraModel = 'simple_pinhole', features: given = null, workers = null, seed = 0, signal = null,
   onProgress = null, onLog = null } = {}) {
   if (photos.length < 2) throw new Error(`Reconstruction needs at least two photos; this folder has ${photos.length}.`);
   const images = photos.map(([name, data]) => ({ name, data })), names = photos.map(([name]) => name), n = photos.length;
@@ -227,17 +230,53 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   try {
     rec = await reconstruct(names, features, verified, { seed, onLog, signal, variant: build, maxTracks: maxTracks ?? undefined,
       threads: threads ?? undefined, positioningSolver: positioningSolver ?? undefined, positioningOrdering, verbose,
-      externalPositioning: external, centreSolve, pairWorkers, bundleAdjustment: ba });
+      externalPositioning: external, centreSolve, pairWorkers, bundleAdjustment: ba, cameraModel });
   }
   catch (e) { if (e && typeof e === 'object') { e.features = found; e.memory64 = wide; } throw e; }
   onProgress?.({ stage: 'mapping', done: 1, total: 1 });
   const t3 = performance.now();
   const registered = rec.images.filter(im => im.registered).length;
   if (registered < 2) throw new Error(`The photos could not be tied together: ${registered} of ${n} got a camera pose.`);
-  const model = toColmapBinary(rec, features), files = new Map();
-  for (const [name, data] of photos) files.set('images/' + name, data);
+  // Radial cameras: COLMAP's image_undistorter, as pipeline.py runs it before training (PINHOLE cameras, the photos
+  // resampled into them, keypoints moved); pinhole cameras need none.
+  let model, files = new Map(), undistorted = null;
+  if (/radial/.test(cameraModel)) {
+    const t = performance.now();
+    undistorted = await undistortScene(photos, rec, features, signal);
+    model = undistorted.model;
+    for (const [name, data] of undistorted.images) files.set('images/' + name, data);
+    onLog?.(`undistorted ${undistorted.images.size} photos into PINHOLE cameras in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+  } else {
+    model = toColmapBinary(rec, features);
+    for (const [name, data] of photos) files.set('images/' + name, data);
+  }
   for (const [name, bytes] of Object.entries(model)) files.set('sparse/0/' + name, bytes);
   return { files, model, reconstruction: rec, features: found, summary: { photos: n, registered, points: rec.points.length, keypoints,
-    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: external ? 'gpu' : 'wasm', bundleAdjustment: ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, camera: rec.camera,
+    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: external ? 'gpu' : 'wasm', bundleAdjustment: ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, cameraModel, camera: rec.camera,
+    undistortedCamera: undistorted?.first ?? null,
     seconds: { features: (t1 - t0) / 1000, matching: (t2 - t1) / 1000, mapping: (t3 - t2) / 1000 } } };
+}
+
+/**
+ * colmap image_undistorter on the registered photos (UndistortCameraOptions defaults, bilinear warp, JPEG at quality 100 as
+ * COLMAP writes it, PNG kept PNG): the undistorted photos and the model with PINHOLE cameras and keypoints moved into them.
+ */
+async function undistortScene(photos, rec, features, signal) {
+  const images = new Map(), und = new Map();
+  for (let i = 0; i < rec.images.length; i++) {
+    const im = rec.images[i];
+    if (!im.registered) continue;
+    if (signal?.aborted) throw new DOMException('cancelled', 'AbortError');
+    const cam = im.camera ?? rec.camera, pin = undistortCamera(cam), [name, blob] = photos[i];
+    const img = await decodeImage(new Uint8Array(await blob.arrayBuffer()));
+    const rgba = undistortImage({ data: img.data, width: img.width, height: img.height, channels: img.channels }, cam, pin);
+    const canvas = new OffscreenCanvas(pin.width, pin.height);
+    canvas.getContext('2d').putImageData(new ImageData(rgba, pin.width, pin.height), 0, 0);
+    images.set(name, await canvas.convertToBlob(/\.png$/i.test(name) ? { type: 'image/png' } : { type: 'image/jpeg', quality: 1 }));
+    und.set(i, { cam, pin });
+  }
+  const first = und.values().next().value?.pin ?? null;
+  const out = { ...rec, camera: first ?? rec.camera, images: rec.images.map((im, i) => (und.has(i) ? { ...im, camera: und.get(i).pin } : im)) };
+  const model = toColmapBinary(out, features, (i, x, y) => { const u = und.get(i); return u ? undistortPoint(u.cam, u.pin, x, y) : [x, y]; });
+  return { images, model, first };
 }

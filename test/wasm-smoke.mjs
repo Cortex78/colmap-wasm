@@ -188,7 +188,13 @@ for (const [label, file] of builds) {
       : [[1, 0], [1, 2], [1, 3]];
     for (const [threads, solver] of runs) {
       log = [];
-      const t = performance.now(), q = map(m, benchScene, [0, 0, 0, 0, 0, 1, threads, solver]);
+      const t = performance.now();
+      let q;
+      try { q = map(m, benchScene, [0, 0, 0, 0, 0, 1, threads, solver]); }
+      catch (e) {
+        ok(false, `bench ${label}: ${threads} thread(s), solver ${solver}: ${e.message}; wasm memory ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB; last log lines:\n  ${log.slice(-15).join("\n  ")}`);
+        break;
+      }
       const s = ((performance.now() - t) / 1000).toFixed(1);
       // Ceres FullReport lines of the positioning solve (the first full report after "global positioner").
       const at = log.findIndex((l) => /Solving the global positioner/.test(l));
@@ -199,7 +205,8 @@ for (const [label, file] of builds) {
       console.log(`bench ${label}: ${threads} thread(s), solver ${["sparse_schur", "sparse_schur", "iterative_schur", "cgnr"][solver]}: ` +
         `${q.registered}/${benchScene.cams.length} cameras, rot ${q.rot.toFixed(3)} deg, dist ${(100 * q.scale).toFixed(3)} %, total ${s} s; ` +
         `positioning: Jacobian ${time("Jacobian & residual evaluation")} s, linear solver ${time("Linear solver  ")} s, total ${time("Total  ")} s, ` +
-        `iterations ${time("Successful steps")}+${time("Unsuccessful steps")}; ${stage("geometric verification in")}`);
+        `iterations ${time("Successful steps")}+${time("Unsuccessful steps")}; ${stage("geometric verification in")}; ` +
+        `wasm memory ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB`);
     }
   }
 

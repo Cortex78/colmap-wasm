@@ -756,10 +756,20 @@ export function solvePointsCpu(p, log) {
     }
     const R = new Float64Array(2 * no), JP = new Float64Array(6 * no);
     const rho = [0, 0, 0], Pc = [0, 0, 0];
+    // Per observation, observe()'s inputs gathered once: the frame's matrix offset, the camera's
+    // model and parameter offset, the point offset.
+    const oF = new Int32Array(no), oM = new Int32Array(no), oC = new Int32Array(no), oJ = new Int32Array(no);
+    for (let k = 0; k < no; k++) {
+        oF[k] = obsFrame[k];
+        oM[k] = cameraModel[obsCamera[k]];
+        oC[k] = cameraOffset[obsCamera[k]];
+        oJ[k] = 3 * obsPoint[k];
+    }
+    // observe() for a held frame and camera: the camera point, then the residual, and with `jac`
+    // the point Jacobian, in observe()'s arithmetic. Writes rv[0..1] and jp[0..5].
     const rv = new Float64Array(2), jp = new Float64Array(6);
-    // observe() for a held frame and camera: the residual, and with `jac` the point Jacobian.
     const project = (k, X, jac) => {
-        const f = obsFrame[k], c = obsCamera[k], j = 3 * obsPoint[k], o = 7 * f, m = 9 * f;
+        const f = oF[k], j = oJ[k], o = 7 * f, m = 9 * f;
         const X0 = X[j], X1 = X[j + 1], X2 = X[j + 2];
         let P0, P1, P2;
         if (useMatrix[f]) {
@@ -786,48 +796,53 @@ export function solvePointsCpu(p, log) {
             }
             return;
         }
-        const co = cameraOffset[c], model = cameraModel[c];
+        const co = oC[k], model = oM[k];
         const iz = 1 / P2, u = P0 * iz, v = P1 * iz;
-        let fx, fy, cx, cy, g = 1, gu = 0, gv = 0;
         const r2 = u * u + v * v;
-        if (model === CameraModel.Pinhole) {
-            fx = params[co];
-            fy = params[co + 1];
-            cx = params[co + 2];
-            cy = params[co + 3];
-        }
-        else {
+        let fx, fy, cx, cy, g = 1, gu = 0, gv = 0;
+        if (model === CameraModel.SimpleRadial) {
             fx = fy = params[co];
             cx = params[co + 1];
             cy = params[co + 2];
-        }
-        if (model === CameraModel.SimpleRadial) {
             const k1 = params[co + 3];
             g = 1 + k1 * r2;
             gu = 2 * k1 * u;
             gv = 2 * k1 * v;
-        }
-        else if (model === CameraModel.Radial) {
-            const k1 = params[co + 3], k2 = params[co + 4];
-            g = 1 + k1 * r2 + k2 * r2 * r2;
-            gu = 2 * u * (k1 + 2 * k2 * r2);
-            gv = 2 * v * (k1 + 2 * k2 * r2);
-        }
-        if (model === CameraModel.SimpleRadial || model === CameraModel.Radial) {
             const du = u * (g - 1), dv = v * (g - 1);
             rv[0] = fx * (u + du) + cx - obsXy[2 * k];
             rv[1] = fy * (v + dv) + cy - obsXy[2 * k + 1];
         }
         else {
-            rv[0] = (fx * P0) / P2 + cx - obsXy[2 * k];
-            rv[1] = (fy * P1) / P2 + cy - obsXy[2 * k + 1];
+            if (model === CameraModel.Pinhole) {
+                fx = params[co];
+                fy = params[co + 1];
+                cx = params[co + 2];
+                cy = params[co + 3];
+            }
+            else {
+                fx = fy = params[co];
+                cx = params[co + 1];
+                cy = params[co + 2];
+            }
+            if (model === CameraModel.Radial) {
+                const k1 = params[co + 3], k2 = params[co + 4];
+                g = 1 + k1 * r2 + k2 * r2 * r2;
+                gu = 2 * u * (k1 + 2 * k2 * r2);
+                gv = 2 * v * (k1 + 2 * k2 * r2);
+                const du = u * (g - 1), dv = v * (g - 1);
+                rv[0] = fx * (u + du) + cx - obsXy[2 * k];
+                rv[1] = fy * (v + dv) + cy - obsXy[2 * k + 1];
+            }
+            else {
+                rv[0] = (fx * P0) / P2 + cx - obsXy[2 * k];
+                rv[1] = (fy * P1) / P2 + cy - obsXy[2 * k + 1];
+            }
         }
         if (!jac)
             return;
         const a00 = fx * (g + u * gu), a01 = fx * u * gv, a10 = fy * v * gu, a11 = fy * (g + v * gv);
         const du0 = iz, du2 = -u * iz, dv1 = iz, dv2 = -v * iz;
         const A0 = a00 * du0, A1 = a01 * dv1, A2 = a00 * du2 + a01 * dv2, A3 = a10 * du0, A4 = a11 * dv1, A5 = a10 * du2 + a11 * dv2;
-        // observe(): A M with M from quaternionMatrix (Mf holds the same values).
         jp[0] = A0 * Mf[m] + A1 * Mf[m + 3] + A2 * Mf[m + 6];
         jp[1] = A0 * Mf[m + 1] + A1 * Mf[m + 4] + A2 * Mf[m + 7];
         jp[2] = A0 * Mf[m + 2] + A1 * Mf[m + 5] + A2 * Mf[m + 8];
@@ -953,7 +968,7 @@ export function solvePointsCpu(p, log) {
     let termination = Termination.NoConvergence, message = "maximum iterations";
     let lastSuccessful = true;
     let gMax = gradientMax();
-    const Hinv = new Float64Array(9 * np), Hd = new Float64Array(9), yP = new Float64Array(3 * np), nx = new Float64Array(points.length);
+    const Hinv = new Float64Array(9 * np), yP = new Float64Array(3 * np), nx = new Float64Array(points.length);
     for (;;) {
         if (iterations >= p.maxIterations) {
             termination = Termination.NoConvergence;
@@ -980,15 +995,26 @@ export function solvePointsCpu(p, log) {
         for (let j = 0; j < np; j++) {
             if (pointConstant[j])
                 continue;
-            for (let e = 0; e < 9; e++)
-                Hd[e] = H0[9 * j + e];
-            Hd[0] += diagP[3 * j] / radius;
-            Hd[4] += diagP[3 * j + 1] / radius;
-            Hd[8] += diagP[3 * j + 2] / radius;
-            if (!inverse3(Hd, 0, Hinv, 9 * j)) {
+            // inverse3 of the damped block, its arithmetic inline.
+            const h = 9 * j;
+            const a00 = H0[h] + diagP[3 * j] / radius, a01 = H0[h + 1], a02 = H0[h + 2];
+            const a11 = H0[h + 4] + diagP[3 * j + 1] / radius, a12 = H0[h + 5], a22 = H0[h + 8] + diagP[3 * j + 2] / radius;
+            const c00 = a11 * a22 - a12 * a12, c01 = a02 * a12 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+            const det = a00 * c00 + a01 * c01 + a02 * c02;
+            if (!(Math.abs(det) > 0) || !Number.isFinite(det)) {
                 ok = false;
                 break;
             }
+            const i11 = a00 * a22 - a02 * a02, i12 = a01 * a02 - a00 * a12, i22 = a00 * a11 - a01 * a01;
+            Hinv[h] = c00 / det;
+            Hinv[h + 1] = c01 / det;
+            Hinv[h + 2] = c02 / det;
+            Hinv[h + 3] = c01 / det;
+            Hinv[h + 4] = i11 / det;
+            Hinv[h + 5] = i12 / det;
+            Hinv[h + 6] = c02 / det;
+            Hinv[h + 7] = i12 / det;
+            Hinv[h + 8] = i22 / det;
         }
         tAsm += performance.now() - ta;
         let model = 0, finite = ok;

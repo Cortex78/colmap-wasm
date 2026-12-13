@@ -145,10 +145,17 @@ def main(demo, out_path):
 
 
 # The page's start-up: decode the embedded files, make the modules, patch fetch and Worker, run.
+# Workers start from a data: URL (classic), which keeps them secure contexts with WebGPU when the page
+# has an opaque origin (opened from disk): a worker from a blob: URL of an opaque origin is neither a
+# secure context nor allowed to load modules. Each worker receives the module sources and the files as
+# its first message, makes blob: URLs of its own, and imports its entry module; the messages the page
+# posts meanwhile wait and are delivered after it.
 BOOT = r"""
 (async () => {
   const BASE = @@BASE@@, GRAPH = @@GRAPH@@, ORDER = @@ORDER@@;
   const nativeFetch = self.fetch.bind(self);
+  const say = t => { const m = document.getElementById('msg'); if (m) m.textContent = t; };
+  if (document.readyState === 'loading') await new Promise(r => document.addEventListener('DOMContentLoaded', r, { once: true }));
   const els = new Map([...document.querySelectorAll('script[type="application/x-vfs"]')].map(e => [e.dataset.p, e]));
   const bytes = async e => {
     const b64 = e.textContent;
@@ -157,70 +164,80 @@ BOOT = r"""
     if (e.dataset.z) u8 = new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
     return u8;
   };
-  const say = t => { const m = document.getElementById('msg'); if (m) m.textContent = t; };
-  if (document.readyState === 'loading') await new Promise(r => document.addEventListener('DOMContentLoaded', r, { once: true }));
+  // Shared by the page and the workers: blob: URLs of the modules (each static relative import
+  // replaced by its dependency's URL, dependencies first) and of the files, then fetch and Worker
+  // patched so that URLs under BASE resolve to them.
+  const setup = (g, v, lazyBlob, bootUrl) => {
+    const M = {}, A = {};
+    for (const p of v.order) {
+      let s = v.sources[p];
+      for (const d of v.graph[p]) s = s.split('__VFSDEP:' + d + '__').join(M[d]);
+      M[p] = URL.createObjectURL(new Blob([s], { type: 'text/javascript' }));
+    }
+    for (const [p, b] of Object.entries(v.assets)) A[p] = URL.createObjectURL(b);
+    const path = u => decodeURIComponent(u.slice(v.base.length).split(/[?#]/)[0]);
+    const href = x => typeof x === 'string' ? x : x instanceof URL ? x.href : x && typeof x.url === 'string' ? x.url : String(x);
+    const nf = g.fetch.bind(g);
+    g.__VFS = { module: p => { if (!M[p]) throw new Error('vfs: no module ' + p); return M[p]; } };
+    g.fetch = function (input, init) {
+      const u = href(input);
+      if (u.startsWith(v.base)) {
+        const p = path(u);
+        if (A[p]) return nf(A[p]);
+        if (M[p]) return nf(M[p]);
+        const b = lazyBlob && lazyBlob(p);
+        if (b) return b.then(blob => new Response(blob, { headers: { 'Content-Type': blob.type } }));
+        return Promise.resolve(new Response('not in this page: ' + p, { status: 404, statusText: 'Not Found' }));
+      }
+      return nf(input, init);
+    };
+    const NW = g.Worker;
+    if (NW) g.Worker = class extends NW {
+      constructor(url, opts) {
+        const u = href(url);
+        if (!u.startsWith(v.base)) { super(url, opts); return; }
+        const p = path(u);
+        if (!M[p]) throw new Error('vfs: no worker module ' + p);
+        super(bootUrl, opts && opts.name ? { name: opts.name } : undefined);
+        super.postMessage({ __vfs: { ...v, entry: p } });
+      }
+    };
+    return M;
+  };
+  const workerBoot = `const setup = ${setup.toString()};
+const queue = []; let started = false, ready = false;
+self.addEventListener('message', e => {
+  if (!started && e.data && e.data.__vfs) {
+    e.stopImmediatePropagation(); started = true;
+    const v = e.data.__vfs, M = setup(self, v, null, self.location.href);
+    import(M[v.entry]).then(() => {
+      ready = true;
+      for (const q of queue.splice(0)) self.dispatchEvent(new MessageEvent('message', { data: q.data, ports: [...q.ports] }));
+    }, err => setTimeout(() => { throw err; }));
+    return;
+  }
+  if (!ready) { e.stopImmediatePropagation(); queue.push(e); }
+});`;
+  const bootUrl = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(workerBoot);
   try {
     say('Unpacking the page…');
-    // Modules, dependencies first: each static relative import becomes its dependency's blob URL.
-    const M = {}, text = new TextDecoder();
-    const sources = await Promise.all(ORDER.map(p => bytes(els.get(p)).then(b => text.decode(b))));
-    ORDER.forEach((p, i) => {
-      let s = sources[i];
-      for (const d of GRAPH[p]) s = s.split('__VFSDEP:' + d + '__').join(M[d]);
-      M[p] = URL.createObjectURL(new Blob([s], { type: 'text/javascript' }));
-    });
-    // Files the workers fetch (wasm, kernel manifests): blob URLs now. Photos and notices: on first use.
-    const A = {}, lazy = new Map();
-    await Promise.all([...els].filter(([p, e]) => !(p in M) && !e.dataset.lazy).map(async ([p, e]) => {
-      A[p] = URL.createObjectURL(new Blob([await bytes(e)], { type: e.dataset.t }));
+    const text = new TextDecoder(), sources = {};
+    await Promise.all(ORDER.map(async p => { sources[p] = text.decode(await bytes(els.get(p))); }));
+    // Files the workers fetch (wasm, kernel manifests) now; photos and notices on first use.
+    const assets = {}, lazy = new Map();
+    await Promise.all([...els].filter(([p, e]) => !(p in sources) && !e.dataset.lazy).map(async ([p, e]) => {
+      assets[p] = new Blob([await bytes(e)], { type: e.dataset.t });
     }));
     const lazyBlob = p => {
       const e = els.get(p);
-      if (!e || p in M || p in A) return null;
+      if (!e || p in sources || p in assets) return null;
       if (!lazy.has(p)) lazy.set(p, bytes(e).then(b => new Blob([b], { type: e.dataset.t })));
       return lazy.get(p);
     };
-    // The same patch runs in the page and, through a prelude module, in every worker.
-    const install = (g, BASE, M, A, lazyBlob, prelude) => {
-      const path = u => decodeURIComponent(u.slice(BASE.length).split(/[?#]/)[0]);
-      const href = x => typeof x === 'string' ? x : x instanceof URL ? x.href : x && typeof x.url === 'string' ? x.url : String(x);
-      const nf = g.fetch.bind(g);
-      g.__VFS = { module: p => M[p] ?? (() => { throw new Error('vfs: no module ' + p); })() };
-      g.fetch = function (input, init) {
-        const u = href(input);
-        if (u.startsWith(BASE)) {
-          const p = path(u);
-          if (A[p]) return nf(A[p]);
-          if (M[p]) return nf(M[p]);
-          const b = lazyBlob && lazyBlob(p);
-          if (b) return b.then(blob => new Response(blob, { headers: { 'Content-Type': blob.type } }));
-          return Promise.resolve(new Response('not in this page: ' + p, { status: 404, statusText: 'Not Found' }));
-        }
-        return nf(input, init);
-      };
-      const NW = g.Worker;
-      if (NW) {
-        const wrapped = {};
-        g.Worker = class extends NW {
-          constructor(url, opts) {
-            const u = href(url);
-            if (!u.startsWith(BASE)) { super(url, opts); return; }
-            const p = path(u);
-            if (!M[p]) throw new Error('vfs: no worker module ' + p);
-            wrapped[p] ??= URL.createObjectURL(new Blob([`import ${JSON.stringify(prelude())};\nimport ${JSON.stringify(M[p])};\n`], { type: 'text/javascript' }));
-            super(wrapped[p], { ...(opts || {}), type: 'module' });
-          }
-        };
-      }
-    };
-    const preludeSrc = `const install = ${install.toString()};\n` +
-      `install(self, ${JSON.stringify(BASE)}, ${JSON.stringify(M)}, ${JSON.stringify(A)}, null, () => import.meta.url);\n`;
-    const PRELUDE = URL.createObjectURL(new Blob([preludeSrc], { type: 'text/javascript' }));
-    install(self, BASE, M, A, lazyBlob, () => PRELUDE);
-    // Links to the embedded notices.
+    const M = setup(self, { base: BASE, sources, graph: GRAPH, order: ORDER, assets }, lazyBlob, bootUrl);
     for (const a of document.querySelectorAll('a[href]')) {
       const p = a.getAttribute('href');
-      if (els.has(p)) a.addEventListener('click', async ev => { ev.preventDefault(); const b = await lazyBlob(p); window.open(URL.createObjectURL(b), '_blank'); });
+      if (els.has(p)) a.addEventListener('click', async ev => { ev.preventDefault(); window.open(URL.createObjectURL(await lazyBlob(p)), '_blank'); });
     }
     say('');
     await import(M['index.module.js']);

@@ -4,7 +4,7 @@
 // (wasm exceptions), where gl_run returns a Promise.
 import { solveRelposeInWorkers, warmRelposePool } from "./glomap-relpose-pool.js";
 import { solveInWorker, warmPositioningGpu } from "./positioning-worker.js";
-import { solveBundleInWorker, warmBundleGpu } from "./bundle-worker.js";
+import { setBundleDump, solveBundleInWorker, warmBundleGpu } from "./bundle-worker.js";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const describe = (e) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
 self.addEventListener("error", (e) => {
@@ -23,6 +23,7 @@ async function run(m, req) {
     m._gl_option(3, req.bundleAdjustment ?? 0);
     positioningMode = req.positioning ?? 0;
     bundleMode = req.bundleAdjustment ?? 0;
+    setBundleDump(req.dumpBundles ? (problem) => post({ kind: "bundle", problem }) : null);
     if ((req.relposeWorkers ?? 0) > 0)
         warmRelposePool(req.relposeWorkers);
     if (positioningMode > 0)

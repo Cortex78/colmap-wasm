@@ -13,11 +13,15 @@ const describe = (r) => `cost ${r.initialCost.toExponential(6)} -> ${r.finalCost
  * it cannot, so that Ceres takes over. `mode`: 1 on the GPU, 2 the double-precision reference on
  * the CPU, 3 on the GPU with each problem also solved on the CPU and compared.
  */
+/** Set by a request with dumpBundles: receives a copy of each problem before it is solved. */
+export let bundleDump = null;
+export function setBundleDump(f) { bundleDump = f; }
 export async function solveBundleInWorker(m, descriptor, log, mode = 1) {
     // A module that writes -2 in the termination slot takes a partial solution (termination 3): the
     // state after the successful steps, for Ceres to finish from (GLOMAP's hook; COLMAP's declines).
     const acceptsPartial = m.HEAPF64[descriptor / 8 + 32] === -2;
     const p = readBundleProblem(m, descriptor);
+    bundleDump?.(readBundleProblem(m, descriptor));
     const head = `external bundle adjustment: ${p.frameMode.length} frames, ${p.pointConstant.length} points, ${p.obsPoint.length} observations`;
     if (mode === 2) {
         const r = solveBundleCpu(p);

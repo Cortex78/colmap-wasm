@@ -46,7 +46,7 @@ export async function benchLocal(key, name, runs, { stride = 1, limit = Infinity
  * GLOMAP in the page on a database file the mirror serves (e.g. a native PERF-GS run's database.db), as the demo hands
  * it over, compared with a model directory (the native glomap output). Results in window.__gdb_<key>.
  */
-export async function glomapOnDatabase(key, dbUrl, refDir, { relposeWorkers = 12, positioning = 1, bundleAdjustment = 1, memory64 = false, allLogs = false } = {}) {
+export async function glomapOnDatabase(key, dbUrl, refDir, { relposeWorkers = 12, positioning = 1, bundleAdjustment = 1, memory64 = false, allLogs = false, dumpBundles = false } = {}) {
   const out = window['__gdb_' + key] = { done: false, logs: [] };
   const t0 = performance.now(), stamp = () => +((performance.now() - t0) / 1000).toFixed(1);
   try {
@@ -57,10 +57,11 @@ export async function glomapOnDatabase(key, dbUrl, refDir, { relposeWorkers = 12
       w.onmessage = ({ data }) => {
         if (data.kind === 'log') { if (allLogs || /Running |Reconstruction done|external|relative poses|Elapsed|report|wasm memory|Filtered/.test(data.text)) out.logs.push([stamp(), data.text.trim().slice(0, allLogs ? 400 : 220)]); }
         else if (data.kind === 'error') reject(new Error(data.text));
+        else if (data.kind === 'bundle') (window['__gdbba_' + key] ??= []).push(data.problem);
         else resolve(data);
       };
       w.onerror = e => reject(new Error(e.message || 'worker stopped'));
-      w.postMessage({ kind: 'glomap', database, relposeWorkers, positioning, bundleAdjustment }, [database.buffer]);
+      w.postMessage({ kind: 'glomap', database, relposeWorkers, positioning, bundleAdjustment, dumpBundles }, [database.buffer]);
     });
     w.terminate();
     out.seconds = stamp();

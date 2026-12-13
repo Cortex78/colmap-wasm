@@ -119,7 +119,7 @@ async function workerCount(photo) {
  * workers apply 3200 themselves), with the keypoints scaled back to the full photo as COLMAP's ScaleKeypoints does.
  * The photos are reduced in batches so that only one batch of bitmaps is held at a time.
  */
-async function extractReduced(images, maxSide, { workers, signal, onProgress }) {
+async function extractReduced(images, maxSide, { workers, sift, signal, onProgress }) {
   const out = [], batch = 48;
   for (let at = 0; at < images.length; at += batch) {
     const part = await Promise.all(images.slice(at, at + batch).map(async ({ name, data }) => {
@@ -131,7 +131,7 @@ async function extractReduced(images, maxSide, { workers, signal, onProgress }) 
       return { name, data: small, W, H };
     }));
     let feats;
-    try { feats = await extractFeatures(part, { workers, signal, onProgress: (done) => onProgress?.(at + done, images.length) }); }
+    try { feats = await extractFeatures(part, { workers, sift, signal, onProgress: (done) => onProgress?.(at + done, images.length) }); }
     finally { part.forEach(p => p.data.close()); }
     feats.forEach((f, i) => {
       const { W, H } = part[i], sx = W / f.width, sy = H / f.height, kp = f.keypoints;
@@ -164,7 +164,7 @@ function strongest(f, n) {
  *   positioningOrdering?: boolean, verbose?: boolean, positioning?: 'auto' | 'gpu' | 'wasm',
  *   centreSolve?: 'gpu' | 'cpu' | 'check', pairWorkers?: number | 'auto', bundleAdjustment?: 'auto' | 'gpu' | 'cpu' | 'check' | 'wasm',
  *   cameraModel?: 'simple_pinhole' | 'simple_radial_per_image' | 'simple_radial' | 'simple_pinhole_per_image' | null,
- *   mapper?: 'glomap' | 'colmap',
+ *   mapper?: 'glomap' | 'colmap', sift?: 'gpu' | 'cpu',
  *   workers?: number, seed?: number,
  *   signal?: AbortSignal | null, onProgress?: (p: {stage: 'features' | 'matching' | 'mapping', done: number, total: number}) => void,
  *   onLog?: (line: string) => void}} [o]  verify 'auto': 'all' up to 300 pairs (25 photos exhaustive), else 'neighbours'
@@ -172,7 +172,7 @@ function strongest(f, n) {
  */
 export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive', verify = 'auto', partners = 8, retrieval = 'auto', siftSize = null, maxFeatures = null, memory64 = 'auto', maxTracks = null, variant = 'auto', threads = null,
   positioningSolver = 'iterative_schur', positioningOrdering = false, verbose = false, positioning = 'auto', centreSolve = 'gpu', pairWorkers = 'auto',
-  bundleAdjustment = 'auto', cameraModel = null, mapper = 'glomap', features: given = null, workers = null, seed = 0, signal = null,
+  bundleAdjustment = 'auto', cameraModel = null, mapper = 'glomap', sift = 'gpu', features: given = null, workers = null, seed = 0, signal = null,
   onProgress = null, onLog = null } = {}) {
   if (photos.length < 2) throw new Error(`Reconstruction needs at least two photos; this folder has ${photos.length}.`);
   // mapper 'glomap': PERF-GS's front end (pipeline.py): a SIMPLE_RADIAL camera per photo as colmap feature_extractor
@@ -189,7 +189,10 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   cameraModel ??= glomap ? 'simple_radial_per_image' : 'simple_pinhole';
   const images = photos.map(([name, data]) => ({ name, data })), names = photos.map(([name]) => name), n = photos.length;
   const t0 = performance.now();
-  const featureOptions = { workers: workers ?? await workerCount(photos[0][1]), signal, onProgress: (done, total) => onProgress?.({ stage: 'features', done, total }) };
+  // sift 'gpu': SiftGPU's CUDA path in WGSL, as feature_extractor runs on a CUDA machine (PERF-GS's default); 'cpu':
+  // COLMAP's CPU SIFT in WebAssembly, identical to native's CPU run.
+  if (sift === 'gpu' && !navigator.gpu) sift = 'cpu';
+  const featureOptions = { workers: workers ?? (sift === 'gpu' ? 2 : await workerCount(photos[0][1])), sift, signal, onProgress: (done, total) => onProgress?.({ stage: 'features', done, total }) };
   // A failed mapping hands its features back on the error (error.features), so that a retry can skip SIFT.
   const found = given ?? (siftSize ? await extractReduced(images, siftSize, featureOptions) : await extractFeatures(images, featureOptions));
   const features = maxFeatures ? found.map(f => strongest(f, maxFeatures)) : found;
@@ -262,7 +265,7 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   }
   for (const [name, bytes] of Object.entries(model)) files.set('sparse/0/' + name, bytes);
   return { files, model, reconstruction: rec, features: found, summary: { photos: n, registered, points: rec.points.length, keypoints,
-    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: external ? 'gpu' : 'wasm', bundleAdjustment: ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, mapper, cameraModel, camera: rec.camera,
+    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: external ? 'gpu' : 'wasm', bundleAdjustment: ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, mapper, sift: given ? null : sift, cameraModel, camera: rec.camera,
     undistortedCamera: undistorted?.first ?? null,
     seconds: { features: (t1 - t0) / 1000, matching: (t2 - t1) / 1000, mapping: (t3 - t2) / 1000 } } };
 }

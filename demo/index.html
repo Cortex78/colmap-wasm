@@ -121,6 +121,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--em)}
     <label>Photo order <select id="pairs"><option value="exhaustive" selected>Any order: match all pairs</option><option value="sequential">A sequence: match neighbours</option></select></label>
     <label>Pairs verified <select id="verify"><option value="auto" selected>Automatic</option><option value="neighbours">Best partners, fast</option><option value="all">All pairs, as COLMAP</option></select></label>
     <label>Mapper <select id="mapper"><option value="glomap" selected>GLOMAP, as PERF-GS</option><option value="colmap">COLMAP global mapper</option></select></label>
+    <label>Cameras <select id="cameras"><option value="per_image" selected>One per photo, as PERF-GS</option><option value="shared">One for all photos</option></select></label>
   </div>
   <div id="maskRow" style="display:none">
     <label for="mask" style="font-size:14px;text-decoration:underline;cursor:pointer;display:inline-block;min-height:28px">Blue-noise mask (optional): NVIDIA's STBN.zip or a .npy</label>
@@ -457,7 +458,7 @@ async function start() {
   Object.assign(S, { trainer: null, app: null, ready: false, trained: false, gl: null, photoIdx: -1, perView: new Map(), running: true });
   $('badge').style.display = 'none';
   $('view').classList.remove('on'); $('empty').style.display = ''; $('hint').style.display = 'none';
-  ['start', 'export'].forEach(id => $(id).disabled = true); $('stop').disabled = false; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('sample').disabled = true;
+  ['start', 'export'].forEach(id => $(id).disabled = true); $('stop').disabled = false; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('cameras').disabled = $('sample').disabled = true;
   const reuse = S.photos && S.recon, recon = S.photos && !S.recon;
   [...$('stages').children].forEach(li => { if (li.dataset.k !== 'files' && !(reuse && ['features', 'matching', 'poses'].includes(li.dataset.k))) { li.className = ''; li.querySelector('em').textContent = ''; } });
   stage(recon ? 'features' : 'colmap', 'run'); $('fPsnr').textContent = '–'; $('lPsnr').textContent = 'held-out PSNR'; S.reportStep = 0; $('bar').firstElementChild.style.width = '0'; msg('');
@@ -483,7 +484,7 @@ async function start() {
     S.trained = true; $('export').disabled = !S.downloads; $('badge').textContent = `Trained · ${ev.psnr.toFixed(2)} dB held-out`;
     if (!S.downloads) $('export').title = 'Saving files is not available in this view.';
   } catch (e) { msg(e.message); log(e.stack || e.message); [...$('stages').children].forEach(li => { if (li.className === 'run') li.className = ''; }); }
-  finally { S.running = false; clearInterval(S.timer); tick(); $('stop').disabled = true; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('sample').disabled = false; refreshStart(); S.dirty = true; }
+  finally { S.running = false; clearInterval(S.timer); tick(); $('stop').disabled = true; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('cameras').disabled = $('sample').disabled = false; refreshStart(); S.dirty = true; }
 }
 // COLMAP in the page: SIFT per photo in workers, matching on the GPU, then verification and the global mapper
 async function findPoses() {
@@ -494,7 +495,7 @@ async function findPoses() {
     const m = /^\[colmap\] (.+) in ([\d.]+) s$/.exec(l) || /^=== (.+) ===$/.exec(l) || /^(Running .+?) \.\.\.$/.exec(l) || /^(Global bundle adjustment iteration \d \/ \d)/.exec(l);
     if (m && current === 'mapping') msg(`Camera poses: ${m[1].replace(/^Running /, '').replace(/^./, c => c.toUpperCase())}${m[2] ? ` done in ${(+m[2]).toFixed(0)} s` : '…'}`);
   };
-  const run = (step, features) => reconstructScene(S.photos, { pairs: $('pairs').value, verify: $('verify').value, mapper: $('mapper').value, ...step, features, signal: S.abort.signal, onLog: l => { log(`[colmap] ${l}`); said(l); }, onProgress: p => {
+  const run = (step, features) => reconstructScene(S.photos, { pairs: $('pairs').value, verify: $('verify').value, mapper: $('mapper').value, cameraModel: $('cameras').value === 'shared' ? 'simple_radial' : 'simple_radial_per_image', ...step, features, signal: S.abort.signal, onLog: l => { log(`[colmap] ${l}`); said(l); }, onProgress: p => {
     if (p.stage !== current) { stage(keys[current], 'done', (performance.now() - since) / 1000); current = p.stage; since = performance.now(); stage(keys[current], 'run'); }
     const unit = p.stage === 'features' ? 'photos' : p.stage === 'matching' ? 'pairs' : '';
     if (p.total > 1) { $('bar').firstElementChild.style.width = (100 * p.done / p.total).toFixed(1) + '%'; msg(`${names[p.stage]}: ${p.done.toLocaleString('en-GB')} of ${p.total.toLocaleString('en-GB')} ${unit}`); }
@@ -528,7 +529,7 @@ async function findPoses() {
   $('sceneInfo').textContent = `${S.name}: ${s.registered} of ${s.photos} photos posed by ${s.mapper === 'glomap' ? 'GLOMAP' : 'COLMAP'}, ${s.points.toLocaleString('en-GB')} points${s.maxFeatures ? `, from the ${s.maxFeatures.toLocaleString('en-GB')} largest SIFT features of each photo to fit in memory` : ''}.`;
   S.recon = r; S.files = r.files; $('bar').firstElementChild.style.width = '0';
 }
-['pairs', 'verify', 'mapper'].forEach(id => $(id).onchange = () => { if (S.recon) { S.recon = null; S.files = null; } });
+['pairs', 'verify', 'mapper', 'cameras'].forEach(id => $(id).onchange = () => { if (S.recon) { S.recon = null; S.files = null; } });
 $('start').onclick = start;
 window.__perfgsDemo = { setFiles, setPhotos, start, state: S, zipStore, crc32, classifyFiles };   // scripted runs: hand a path -> File map to setFiles, then start()
 $('stop').onclick = () => { S.abort?.abort(); S.trainer?.stop(); $('stop').disabled = true; msg('Stopping after this step…'); };

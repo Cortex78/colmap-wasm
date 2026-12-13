@@ -273,10 +273,12 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
  */
 async function undistortScene(photos, rec, features, signal) {
   const images = new Map(), und = new Map(), jobs = [];
+  // A shared camera stays one camera, as COLMAP's undistorter writes it (PERF-GS fits the lens only on a model with one).
+  const shared = !rec.images.some(im => im.registered && im.camera), sharedPin = shared ? undistortCamera(rec.camera) : null;
   for (let i = 0; i < rec.images.length; i++) {
     const im = rec.images[i];
     if (!im.registered) continue;
-    const cam = im.camera ?? rec.camera, pin = undistortCamera(cam);
+    const cam = im.camera ?? rec.camera, pin = sharedPin ?? undistortCamera(cam);
     und.set(i, { cam, pin });
     jobs.push(i);
   }
@@ -300,7 +302,7 @@ async function undistortScene(photos, rec, features, signal) {
   } finally { pool.forEach(w => w.terminate()); }
   jobs.forEach((i, k) => images.set(photos[i][0], out[k]));
   const first = und.values().next().value?.pin ?? null;
-  const model = { ...rec, camera: first ?? rec.camera, images: rec.images.map((im, i) => (und.has(i) ? { ...im, camera: und.get(i).pin } : im)) };
+  const model = { ...rec, camera: first ?? rec.camera, images: rec.images.map((im, i) => (und.has(i) && !shared ? { ...im, camera: und.get(i).pin } : im)) };
   const files = toColmapBinary(model, features, (i, x, y) => { const u = und.get(i); return u ? undistortPoint(u.cam, u.pin, x, y) : [x, y]; });
   return { images, model: files, first };
 }

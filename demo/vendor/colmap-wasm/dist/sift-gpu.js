@@ -593,6 +593,7 @@ export class SiftGpu {
         for (const l of perLevel)
             l.sort((a, b) => raw[8 * a + 1] - raw[8 * b + 1] || raw[8 * a] - raw[8 * b]);
         const counts = perLevel.map((l) => l.length);
+        const detected = counts.slice();
         let featureNum = 0;
         for (let i = noct - 1; i >= 0; i--)
             for (let j = d - 1; j >= 0; j--) {
@@ -624,7 +625,7 @@ export class SiftGpu {
         }
         starts.push(nk);
         if (nk === 0)
-            return { keypoints: new Float32Array(0), descriptors: new Uint8Array(0), count: 0 };
+            return { keypoints: new Float32Array(0), descriptors: new Uint8Array(0), count: 0, detected };
         this.ensureFeatures(2 * nk);
         dev.queue.writeBuffer(this.keys, 0, keyData, 0, nk * 4);
         const levelPasses = (pipe, n, bufs, perItem, base, extra) => {
@@ -682,7 +683,7 @@ export class SiftGpu {
         }
         fstarts.push(nf);
         if (nf === 0)
-            return { keypoints: new Float32Array(0), descriptors: new Uint8Array(0), count: 0 };
+            return { keypoints: new Float32Array(0), descriptors: new Uint8Array(0), count: 0, detected };
         dev.queue.writeBuffer(this.feats, 0, featData, 0, nf * 4);
         levelPasses("des", (idx) => fstarts[idx + 1] - fstarts[idx], (o, j) => [o.got[j], this.feats, this.des], 16, fstarts, (_u, f) => { f[15] = 3; });
         {
@@ -722,7 +723,7 @@ export class SiftGpu {
                 }
             }
         }
-        return { keypoints, descriptors, count: nf };
+        return { keypoints, descriptors, count: nf, detected };
     }
     /** Linear dispatches beyond 65,535 workgroups go over a second dimension (the shaders index g.x + g.y nw.x WG). */
     dispatch(pass, groups) {

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PERF-GS in the browser</title>
 <script src="coi.js"></script>
-<meta name="claude:search" content="A Gaussian splatting trainer that runs entirely in the browser on WebGPU: pick a folder of photos (or a COLMAP scene), let COLMAP find the camera poses in the page, train PERF-GS splats on the local GPU and watch the model form live. Orbit the trained scene, compare renders with the original photos, read held-out PSNR and save the splats as a PLY. Works like a 3DGS training studio or NeRF trainer with a built-in viewer.">
+<meta name="claude:search" content="A Gaussian splatting trainer that runs entirely in the browser on WebGPU: pick a folder of photos (or a COLMAP scene), let COLMAP find the camera poses in the page, train PERF-GS splats on the local GPU and watch the model form live. Orbit the trained scene, compare renders with the original photos, read the PSNR of every photo and save the splats as a PLY. Works like a 3DGS training studio or NeRF trainer with a built-in viewer.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap">
 <style>
@@ -169,11 +169,11 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--em)}
         <div class="fig"><b id="fStep">0</b><span>steps</span></div>
         <div class="fig"><b id="fCount">0</b><span>splats</span></div>
         <div class="fig"><b id="fTime">0.0 s</b><span>elapsed</span></div>
-        <div class="fig"><b id="fPsnr">–</b><span id="lPsnr">held-out PSNR</span></div>
+        <div class="fig"><b id="fPsnr">–</b><span id="lPsnr">PSNR, every photo</span></div>
       </div>
       <div id="bar"><i></i></div>
       <div id="exportRow">
-        <button id="export" disabled title="A .zip with the PERF-GS .ply, a _viewer.ply for SuperSplat and other viewers, and the camera model">Save splats (.ply in .zip)</button>
+        <button id="export" disabled title="A .zip with the PERF-GS .ply, a _viewer.ply for SuperSplat and other viewers, the PSNR of every photo as CSV, and the camera model">Save splats (.ply in .zip)</button>
         <span id="msg"></span>
       </div>
     </div>
@@ -195,7 +195,7 @@ const $ = id => document.getElementById(id);
 const S = { files: null, name: 'scene', trainer: null, app: null, running: false, ready: false, pose: null, base: null, pivot: null, up: null,
   idx: 0, compare: false, split: 0.5, spin: false, dirty: true, lastDraw: 0, gl: null, photoIdx: -1, perView: new Map(), t0: 0, timer: 0 };
 const STAGES = [['files', 'Read folder'], ['features', 'SIFT features'], ['matching', 'Matching on the GPU'], ['poses', 'Camera poses'], ['colmap', 'COLMAP model read'], ['stereo', 'Stereo seeds'], ['targets', 'Photos decoded'], ['lens', 'Lens fall-off fit'],
-  ['pipeline', 'GPU kernels and buffers'], ['structure', 'Structure fields'], ['train', 'Training'], ['evaluate', 'Held-out PSNR']];
+  ['pipeline', 'GPU kernels and buffers'], ['structure', 'Structure fields'], ['train', 'Training'], ['evaluate', 'PSNR on every photo']];
 const fmtCount = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
 const logLines = [];
 const log = line => { logLines.push(String(line)); if (logLines.length > 400) logLines.shift(); $('log').textContent = logLines.join('\n'); $('log').scrollTop = 1e9; };
@@ -476,7 +476,7 @@ async function start() {
   ['start', 'export'].forEach(id => $(id).disabled = true); $('stop').disabled = false; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('cameras').disabled = $('sift').disabled = $('alpha').disabled = $('sample').disabled = true;
   const reuse = S.photos && S.recon, recon = S.photos && !S.recon;
   [...$('stages').children].forEach(li => { if (li.dataset.k !== 'files' && !(reuse && ['features', 'matching', 'poses'].includes(li.dataset.k))) { li.className = ''; li.querySelector('em').textContent = ''; } });
-  stage(recon ? 'features' : 'colmap', 'run'); $('fPsnr').textContent = '–'; $('lPsnr').textContent = 'held-out PSNR'; S.reportStep = 0; $('bar').firstElementChild.style.width = '0'; msg('');
+  stage(recon ? 'features' : 'colmap', 'run'); $('fPsnr').textContent = '–'; $('lPsnr').textContent = 'PSNR, every photo'; S.scores = null; S.reportStep = 0; $('bar').firstElementChild.style.width = '0'; msg('');
   S.t0 = performance.now(); S.timer = setInterval(tick, 200);
   const preset = $('preset').value, iters = Math.max(0, +$('steps').value | 0), downsample = +$('ds').value, seed = +$('seed').value | 0;
   try {
@@ -491,13 +491,21 @@ async function start() {
     stage('train', 'run'); msg('Training. The view refreshes between steps.');
     const r = await S.trainer.train({ yieldEvery: 10 });
     $('fStep').textContent = r.steps.toLocaleString('en-GB'); $('fCount').textContent = fmtCount(r.count);
-    stage('evaluate', 'run'); msg('Measuring held-out views…');
-    const ev = await S.trainer.evaluate();
-    $('fPsnr').textContent = ev.psnr.toFixed(2) + ' dB'; $('lPsnr').textContent = `held-out PSNR, ${ev.perView.length} photos`;
+    // PSNR on every input photo: the held-out ones (PERF-GS's protocol, every 8th by name) and the training ones
+    stage('evaluate', 'run'); msg('Measuring every photo…');
+    const sc = S.app.scene, ev = await S.trainer.evaluate({ indices: [...Array(sc.cameraCount).keys()], onView: (k, n) => { $('bar').firstElementChild.style.width = (100 * k / n).toFixed(1) + '%'; } });
+    $('bar').firstElementChild.style.width = '0';
+    const test = new Set(sc.testIndices), names = sc.colmapScene.images.map(e => e.imageName);
+    const mean = vs => vs.length ? vs.reduce((t, v) => t + v.psnr, 0) / vs.length : NaN, dB = x => Number.isFinite(x) ? x.toFixed(2) : '–';
+    const held = ev.perView.filter(v => test.has(v.camera)), seen = ev.perView.filter(v => !test.has(v.camera));
+    const all = mean(ev.perView), pHeld = mean(held), pSeen = mean(seen), low = ev.perView.reduce((a, b) => (b.psnr < a.psnr ? b : a));
+    S.scores = { perView: ev.perView, test, names, all, held: pHeld, seen: pSeen };
+    $('fPsnr').textContent = dB(all) + ' dB'; $('lPsnr').textContent = `all ${ev.perView.length} photos · held-out ${dB(pHeld)} (${held.length}) · training ${dB(pSeen)} (${seen.length})`;
     for (const v of ev.perView) S.perView.set(v.camera, v.psnr);
     for (const o of $('cam').options) { const p = S.perView.get(+o.value); if (p != null) o.textContent += ` · ${p.toFixed(2)} dB`; }
-    msg(`${r.steps} steps in ${r.seconds.toFixed(1)} s, ${fmtCount(r.count)} splats, ${ev.psnr.toFixed(2)} dB on ${ev.perView.length} held-out photos${S.app.lensFit ? `, lens strength ${S.app.lensFit.beta.toFixed(4)}` : ''}.`);
-    S.trained = true; $('export').disabled = !S.downloads; $('badge').textContent = `Trained · ${ev.psnr.toFixed(2)} dB held-out`;
+    log(`[eval] every photo: ${dB(all)} dB on ${ev.perView.length}; held-out ${dB(pHeld)} dB on ${held.length}; training ${dB(pSeen)} dB on ${seen.length}; lowest ${names[low.camera]} ${low.psnr.toFixed(2)} dB`);
+    msg(`${r.steps} steps in ${r.seconds.toFixed(1)} s, ${fmtCount(r.count)} splats, ${dB(all)} dB on all ${ev.perView.length} photos (${dB(pHeld)} dB on ${held.length} held-out photos, ${dB(pSeen)} dB on ${seen.length} training photos), lowest ${names[low.camera]} at ${low.psnr.toFixed(2)} dB${S.app.lensFit ? `, lens strength ${S.app.lensFit.beta.toFixed(4)}` : ''}.`);
+    S.trained = true; $('export').disabled = !S.downloads; $('badge').textContent = `Trained · ${dB(all)} dB on every photo · ${dB(pHeld)} dB held-out`;
     if (!S.downloads) $('export').title = 'Saving files is not available in this view.';
   } catch (e) { msg(e.message); log(e.stack || e.message); [...$('stages').children].forEach(li => { if (li.className === 'run') li.className = ''; }); }
   finally { S.running = false; clearInterval(S.timer); tick(); $('stop').disabled = true; $('folder').disabled = $('loose').disabled = $('mask').disabled = $('pairs').disabled = $('verify').disabled = $('mapper').disabled = $('cameras').disabled = $('sift').disabled = $('alpha').disabled = $('sample').disabled = false; refreshStart(); S.dirty = true; }
@@ -553,6 +561,10 @@ $('stop').onclick = () => { S.abort?.abort(); S.trainer?.stop(); $('stop').disab
 // export: the PLY, stored unchanged inside a .zip (the save allowlist has no .ply)
 const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 function crc32(u8) { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+function scoresCsv({ perView, test, names }) {   // one row per input photo, by name: split and PSNR
+  const rows = perView.map(v => [names[v.camera], test.has(v.camera) ? 'held-out' : 'training', v.psnr.toFixed(3)]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return new TextEncoder().encode(['photo,split,psnr_db', ...rows.map(r => r.join(','))].join('\n') + '\n');
+}
 function zipStore(entries) {   // [[name, Uint8Array], ...], stored without compression
   const d = new Date(), time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
   const parts = [], central = []; let offset = 0;
@@ -575,9 +587,9 @@ $('export').onclick = async () => {
   $('export').disabled = true;
   try {
     msg('Writing the PLY files…'); const plys = await S.trainer.exportPlys();
-    msg('Packing…'); await new Promise(r => setTimeout(r, 30)); const base = `${S.name}_perfgs_${$('preset').value}`, blob = zipStore([[`${base}.ply`, new Uint8Array(plys.training)], [`${base}_viewer.ply`, new Uint8Array(plys.viewer)], ...(S.recon ? Object.entries(S.recon.model).map(([n, u8]) => [`sparse/0/${n}`, u8]) : [])]);
+    msg('Packing…'); await new Promise(r => setTimeout(r, 30)); const base = `${S.name}_perfgs_${$('preset').value}`, blob = zipStore([[`${base}.ply`, new Uint8Array(plys.training)], [`${base}_viewer.ply`, new Uint8Array(plys.viewer)], ...(S.scores ? [[`${base}_psnr_per_photo.csv`, scoresCsv(S.scores)]] : []), ...(S.recon ? Object.entries(S.recon.model).map(([n, u8]) => [`sparse/0/${n}`, u8]) : [])]);
     const r = await S.downloads.save({ filename: `${base}.zip`, data: blob });
-    msg(r.status === 'saved' ? `Saved ${base}.zip (${(blob.size / 1e6).toFixed(0)} MB): ${base}.ply for PERF-GS, ${base}_viewer.ply for SuperSplat and other viewers.` : 'Sent.');
+    msg(r.status === 'saved' ? `Saved ${base}.zip (${(blob.size / 1e6).toFixed(0)} MB): ${base}.ply for PERF-GS, ${base}_viewer.ply for SuperSplat and other viewers, ${base}_psnr_per_photo.csv with the PSNR of every photo.` : 'Sent.');
   } catch (e) { msg(e?.code === 'declined' ? 'Not saved.' : `Not saved: ${e?.message || e}`); }
   finally { $('export').disabled = false; }
 };

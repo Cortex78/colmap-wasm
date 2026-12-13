@@ -83,8 +83,9 @@ export function defaultWorkers() {
 /** COLMAP SIFT (CPU defaults, as `colmap feature_extractor`) on every image. */
 export async function extractFeatures(images, options = {}) {
     const { masks, onProgress, signal } = options;
-    const n = Math.max(1, Math.min(images.length, options.workers ?? defaultWorkers()));
-    const workers = Array.from({ length: n }, buildWorkers[options.variant ?? ""]);
+    const gpu = options.sift === "gpu";
+    const n = Math.max(1, Math.min(images.length, options.workers ?? (gpu ? 2 : defaultWorkers())));
+    const workers = Array.from({ length: n }, gpu ? () => new Worker(new URL("./sift-gpu-worker.js", import.meta.url), { type: "module" }) : buildWorkers[options.variant ?? ""]);
     const results = new Array(images.length);
     let next = 0, done = 0;
     try {

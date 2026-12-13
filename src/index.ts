@@ -12,7 +12,7 @@ export type { PositioningProblem, SolveSummary } from "./positioning.ts";
 export { solvePositioningGpu } from "./positioning-gpu.ts";
 export { createCentreSolver, checkFloatPairs } from "./centre-solve-gpu.ts";
 export type { CentreSolver } from "./centre-solve-gpu.ts";
-export { readBundleProblem, writeBundleSolution, bundleCost, bundleLayout, solveBundleCpu } from "./bundle-adjustment.ts";
+export { readBundleProblem, writeBundleSolution, bundleCost, bundleLayout, solveBundleCpu, solvePointsCpu, bundlePointsOnly } from "./bundle-adjustment.ts";
 export type { BundleProblem, BundleSummary } from "./bundle-adjustment.ts";
 export { solveBundleGpu, prepareBundleGpu, bundleGpuStructure } from "./bundle-adjustment-gpu.ts";
 export { undistortCamera, undistortImage, undistortPoint, camFromImg, imgFromCam } from "./undistort.ts";

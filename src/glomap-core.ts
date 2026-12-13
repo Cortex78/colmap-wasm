@@ -7,7 +7,7 @@ import type { GlomapModule } from "../wasm/glomap-jspi.mjs";
 import type { GlomapMessage, GlomapRequest, WorkerMessage } from "./protocol.ts";
 import { solveRelposeInWorkers, warmRelposePool } from "./glomap-relpose-pool.ts";
 import { solveInWorker, warmPositioningGpu } from "./positioning-worker.ts";
-import { solveBundleInWorker, warmBundleGpu } from "./bundle-worker.ts";
+import { setBundleDump, solveBundleInWorker, warmBundleGpu } from "./bundle-worker.ts";
 
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 const describe = (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
@@ -30,6 +30,7 @@ async function run(m: GlomapModule, req: GlomapRequest): Promise<GlomapMessage> 
   m._gl_option(3, req.bundleAdjustment ?? 0);
   positioningMode = req.positioning ?? 0;
   bundleMode = req.bundleAdjustment ?? 0;
+  setBundleDump(req.dumpBundles ? (problem) => post({ kind: "bundle", problem }) : null);
   if ((req.relposeWorkers ?? 0) > 0) warmRelposePool(req.relposeWorkers!);
   if (positioningMode > 0) warmPositioningGpu();
   if (bundleMode > 0) warmBundleGpu();

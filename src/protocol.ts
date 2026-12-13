@@ -49,6 +49,8 @@ export interface GlomapRequest {
   positioning?: number;
   /** Bundle adjustment outside Ceres (src/bundle-worker.ts), the same modes; 0 Ceres. */
   bundleAdjustment?: number;
+  /** Post each bundle adjustment problem as read, before it is solved ({ kind: "bundle" }), for tests. */
+  dumpBundles?: boolean;
 }
 
 /** From the GLOMAP worker: the number of registered images and the model as COLMAP's binary files. */
@@ -60,4 +62,4 @@ export interface GlomapMessage {
   points3D: Uint8Array;
 }
 
-export type WorkerMessage = FeaturesMessage | MapMessage | GlomapMessage | { kind: "log"; text: string } | { kind: "error"; text: string };
+export type WorkerMessage = FeaturesMessage | MapMessage | GlomapMessage | { kind: "log"; text: string } | { kind: "error"; text: string } | { kind: "bundle"; problem: unknown };

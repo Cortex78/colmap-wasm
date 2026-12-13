@@ -252,16 +252,25 @@ fn pointKernel(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
     else { dg[h] = fdata[P.fDiagP + 3u * j + h]; }
   }
   H[0] = dfFma(H[0], dg[0], P.invRadius); H[3] = dfFma(H[3], dg[1], P.invRadius); H[5] = dfFma(H[5], dg[2], P.invRadius);
-  let c00 = dfSub(dfMul(H[3], H[5]), dfMul(H[4], H[4]));
-  let c01 = dfSub(dfMul(H[2], H[4]), dfMul(H[1], H[5]));
-  let c02 = dfSub(dfMul(H[1], H[4]), dfMul(H[2], H[3]));
-  let det = dfAdd(dfAdd(dfMul(H[0], c00), dfMul(H[1], c01)), dfMul(H[2], c02));
-  let id = dfDiv(ONE, det);
+  // The block scaled by a power of two (exact) to a largest diagonal entry in [1, 2) before the
+  // cofactors: double-float numbers have single precision's exponent range, and the determinant,
+  // cubic in the entries, of a small or nearly singular block (a far point, a short baseline at a
+  // large radius) would otherwise underflow, or lose its low word, where a double keeps it.
+  let sd = max(H[0].x, max(H[3].x, H[5].x));
+  let eb = (bitcast<u32>(sd) >> 23u) & 0xffu;
+  let sc = select(1.0, bitcast<f32>((254u - eb) << 23u), sd > 0.0 && eb >= 1u && eb <= 253u);
+  var Hs: array<vec2<f32>, 6>;
+  for (var e = 0u; e < 6u; e++) { Hs[e] = H[e] * sc; }
+  let c00 = dfSub(dfMul(Hs[3], Hs[5]), dfMul(Hs[4], Hs[4]));
+  let c01 = dfSub(dfMul(Hs[2], Hs[4]), dfMul(Hs[1], Hs[5]));
+  let c02 = dfSub(dfMul(Hs[1], Hs[4]), dfMul(Hs[2], Hs[3]));
+  let det = dfAdd(dfAdd(dfMul(Hs[0], c00), dfMul(Hs[1], c01)), dfMul(Hs[2], c02));
+  let id = dfDiv(ONE, det) * sc;
   var I: array<vec2<f32>, 6>;
   I[0] = dfMul(c00, id); I[1] = dfMul(c01, id); I[2] = dfMul(c02, id);
-  I[3] = dfMul(dfSub(dfMul(H[0], H[5]), dfMul(H[2], H[2])), id);
-  I[4] = dfMul(dfSub(dfMul(H[1], H[2]), dfMul(H[0], H[4])), id);
-  I[5] = dfMul(dfSub(dfMul(H[0], H[3]), dfMul(H[1], H[1])), id);
+  I[3] = dfMul(dfSub(dfMul(Hs[0], Hs[5]), dfMul(Hs[2], Hs[2])), id);
+  I[4] = dfMul(dfSub(dfMul(Hs[1], Hs[2]), dfMul(Hs[0], Hs[4])), id);
+  I[5] = dfMul(dfSub(dfMul(Hs[0], Hs[3]), dfMul(Hs[1], Hs[1])), id);
   for (var e = 0u; e < 6u; e++) { pout[po + e] = I[e]; }
   for (var h = 0u; h < 3u; h++) { pout[po + 6u + h] = b[h]; }
   for (var e = 0u; e < 3u * P.nsh; e++) { pout[po + 9u + e] = C[e]; }

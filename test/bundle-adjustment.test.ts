@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  bundleCost, bundleLayout, observe, quaternionPlus, solveBundleCpu,
+  bundleCost, bundleLayout, bundlePointsOnly, observe, quaternionPlus, solveBundleCpu, solvePointsCpu,
   type BundleProblem,
 } from "../src/bundle-adjustment.ts";
 
@@ -123,4 +123,24 @@ test("bundle adjustment converges from a perturbed start", () => {
   for (let i = 0; i < truth.length; i++) err = Math.max(err, Math.abs(p.points[i] - truth[i]));
   assert.ok(err < 0.05, `point error ${err}`);
   assert.equal(s.termination, 0, s.message);
+});
+
+test("points only: solvePointsCpu takes solveBundleCpu's steps bit for bit", () => {
+  for (const [model, params, loss] of [[2, [500, 320, 240, -0.05], 0], [3, [500, 320, 240, -0.05, 0.01], 3], [1, [500, 520, 320, 240], 1]] as [number, number[], number][]) {
+    const { p, r } = synthetic(model, params, []);
+    // Retriangulation's refinements: every frame and camera held, a few points held too.
+    p.frameMode.fill(1); p.loss = loss as BundleProblem["loss"]; p.maxIterations = 50;
+    p.functionTolerance = 0; p.gradientTolerance = 1e-6; p.parameterTolerance = 0;
+    for (let j = 0; j < p.pointConstant.length; j += 37) p.pointConstant[j] = 1;
+    for (let i = 0; i < p.points.length; i++) p.points[i] += 0.05 * r.n();
+    assert.ok(bundlePointsOnly(p));
+    const q = { ...p, points: p.points.slice() };
+    const a = solveBundleCpu(p), b = solvePointsCpu(q);
+    assert.equal(b.iterations, a.iterations);
+    assert.equal(b.successful, a.successful);
+    assert.equal(b.initialCost, a.initialCost);
+    assert.equal(b.finalCost, a.finalCost);
+    assert.equal(b.message, a.message);
+    assert.deepEqual(Array.from(q.points), Array.from(p.points));
+  }
 });

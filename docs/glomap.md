@@ -52,13 +52,15 @@ Stage times, `glomap.exe` on the workstation's threads against Chrome (relative 
 
 | Stage | `glomap.exe` | Chrome |
 | --- | --- | --- |
-| Relative poses, 12,261 pairs | 21.7 s | 19.5 s |
-| Track establishment | 2.9 s | 7.9 s |
-| Global positioning | 50.6 s | 2.8 s |
-| Bundle adjustment, three rounds | 118.3 s | 13.6 s |
-| Retriangulation | 43.9 s | 94.0 s (the points-only adjustments on WebGPU, a few seconds; the rest is COLMAP's triangulation and track completion on one thread) |
-| Last bundle adjustments | 191 s | 7.0 s |
-| In all | 430.2 s | 146.0 s |
+| Relative poses, 12,261 pairs | 21.7 s | 19.8 s |
+| Track establishment | 2.9 s | 8.0 s |
+| Global positioning | 50.6 s | 2.9 s |
+| Bundle adjustment, three rounds | 118.3 s | 14.7 s |
+| Retriangulation | 43.9 s | 32.0 s (its five points-only adjustments on WebGPU, 2.6 s in the worker; the rest is COLMAP's triangulation, track completion and merging on one thread) |
+| Last bundle adjustments | 191 s | 5.8 s |
+| In all | 430.2 s | 86.7 s |
+
+Retriangulation took 94.0 s here before its first points-only adjustment (76,992 points, 581,938 observations) ran to the end on WebGPU: the double-float solver stopped after 31 successful steps on a NaN model decrease (an underflowing 3 x 3 determinant, docs/gpu-bundle-adjustment.md), and Ceres in wasm took about 69 s over again. Per stage now, from the worker's log stamps: correspondence graph and triangulation 11.7 s, the first completion and merging of tracks 8.1 s, the five adjustments 2.6 s, completion, merging and filtering between them 9.4 s. Natively on one thread (`glomap_run` with timers, the same database): cache and triangulation 5.8 s, completion and merging 1.7 s, the adjustments in Ceres 16.5 s, completion, merging and filtering between them 3.2 s, 29.4 s in all.
 
 Bundle adjustment check on a dumped problem of that run (`ba_6`, after retriangulation: 250 frames, 58,978 points, 512,852 observations): Ceres natively 81 iterations, 1.512534e5 → 1.444595e5; the double-precision reference 81 iterations, 151,253.35596 → 144,459.46333; the WebGPU solver 81 iterations (79 successful), → 144,459.46333 (6e-14 relative), in 4.0 s. GLOMAP's tracks can hold a point twice in one image (10,679 such observations here); the GPU's Schur assembly takes both orders of such a pair in the frame's diagonal block, without which its steps differed from the first iteration.
 
@@ -70,5 +72,6 @@ All three models above, and three of the four other native reference runs (`cpu2
 | --- | --- | --- | --- | --- |
 | GLOMAP, partners | 812 | 85.9 s in all: SIFT 20.9 s, matching 11.1 s, GLOMAP 51.6 s (retriangulation 19.7 s), undistortion about 4 s | 251 posed, rotation 0.09° median and 0.18° largest, position 0.11 % and 0.45 % | 57,267 |
 | GLOMAP, partners, SIFT on WebGPU (docs/sift-gpu.md) | 814 | SIFT 8.7 s, matching 10.7 s, GLOMAP 52.2 s | 251 posed, rotation 0.087° and 0.17°, position 0.11 % and 0.45 % | 56,248 |
+| The same, retriangulation's adjustments run to the end on WebGPU | 814 | SIFT and matching 18.9 s, verification 1.6 s, GLOMAP 38.3 s (retriangulation 17.7 s), undistortion 2.6 s: 63.7 s from the photos | 251 posed, rotation 0.087° and 0.17°, position 0.107 % and 0.45 % | 56,245 |
 | GLOMAP with Ceres in WebAssembly, partners | 812 | GLOMAP 1,121 s | the same | 57,271 |
 | COLMAP 4.2.1 global mapper, every pair | 31,375 | verification 417 s, mapper 85 s | 76 cameras turned by about 176° | 60,671 |

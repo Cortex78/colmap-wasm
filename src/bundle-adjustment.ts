@@ -621,3 +621,325 @@ export function solveBundleCpu(p: BundleProblem, log?: (s: string) => void): Bun
     seconds: { total: (performance.now() - t0) / 1000, evaluate: tEval / 1000, assemble: tAsm / 1000, solve: tSolve / 1000 },
   };
 }
+
+/** Whether every frame and camera of the problem is held (COLMAP's points-only adjustments). */
+export function bundlePointsOnly(p: BundleProblem): boolean {
+  return bundleLayout(p).n === 0;
+}
+
+/**
+ * solveBundleCpu for a problem whose frames and cameras are all held (n = 0), with the same
+ * arithmetic in the same order and without the reduced camera system. Each point's 3 x 3 block is
+ * damped, inverted and back-substituted on its own and only point Jacobians are evaluated. The work
+ * runs point by point over the observations of each point (bundleLayout's pointObs, in observation
+ * order), so a point is loaded once and its normal-equation sums stay in registers; the sums that
+ * span all observations (cost, model) are formed per observation and then added up in observation
+ * order, as solveBundleCpu adds them. Steps, costs and terminations are bit for bit those of
+ * solveBundleCpu (and so Ceres').
+ */
+export function solvePointsCpu(p: BundleProblem, log?: (s: string) => void): BundleSummary {
+  const t0 = performance.now();
+  const L = bundleLayout(p);
+  if (L.n !== 0) throw new Error("solvePointsCpu: the problem has variable frames or cameras");
+  const no = p.obsPoint.length, np = p.pointConstant.length, nf = p.frameMode.length;
+  let tEval = 0, tAsm = 0;
+  let points: Float64Array = p.points.slice();
+  const frames = p.frames, params = p.cameraParams, pointConstant = p.pointConstant;
+  const loss = p.loss, lossScale = p.lossScale, trivial = loss === Loss.Trivial;
+  const start = L.pointStart, order = L.pointObs, nt = start[np];
+  // Rotation matrices of the frames as observe() forms them (quaternionMatrix), and whether
+  // observe() takes the matrix (held frame) or the quaternion (rotate) for the camera point.
+  const Mf = new Float64Array(9 * nf), M: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const useMatrix = new Uint8Array(nf);
+  for (let f = 0; f < nf; f++) {
+    quaternionMatrix(frames, 7 * f, M);
+    for (let e = 0; e < 9; e++) Mf[9 * f + e] = M[e];
+    useMatrix[f] = p.frameMode[f] === FrameMode.Constant ? 1 : 0;
+  }
+  // Per included observation, in point order (t): observe()'s inputs gathered once.
+  const tF = new Int32Array(nt), tM = new Int32Array(nt), tC = new Int32Array(nt), tXY = new Float64Array(2 * nt);
+  for (let t = 0; t < nt; t++) {
+    const k = order[t], c = p.obsCamera[k];
+    tF[t] = p.obsFrame[k]; tM[t] = p.cameraModel[c]; tC[t] = p.cameraOffset[c];
+    tXY[2 * t] = p.obsXy[2 * k]; tXY[2 * t + 1] = p.obsXy[2 * k + 1];
+  }
+  const R = new Float64Array(2 * nt), JP = new Float64Array(6 * nt);
+  const termK = new Float64Array(no); // per observation (k): its cost, or its model term
+  const rho = [0, 0, 0], Pc = [0, 0, 0];
+  const rv = new Float64Array(2), jp = new Float64Array(6);
+  // observe() for a held frame and camera at point (X0, X1, X2): the residual, and with `jac`
+  // the point Jacobian, in observe()'s arithmetic. Writes rv[0..1] and jp[0..5].
+  const project = (t: number, X0: number, X1: number, X2: number, jac: boolean): void => {
+    const f = tF[t], o = 7 * f, m = 9 * f;
+    let P0: number, P1: number, P2: number;
+    if (useMatrix[f]) {
+      P0 = Mf[m] * X0 + Mf[m + 1] * X1 + Mf[m + 2] * X2 + frames[o + 4];
+      P1 = Mf[m + 3] * X0 + Mf[m + 4] * X1 + Mf[m + 5] * X2 + frames[o + 5];
+      P2 = Mf[m + 6] * X0 + Mf[m + 7] * X1 + Mf[m + 8] * X2 + frames[o + 6];
+    } else {
+      rotate(frames, o, X0, X1, X2, Pc);
+      P0 = Pc[0] + frames[o + 4]; P1 = Pc[1] + frames[o + 5]; P2 = Pc[2] + frames[o + 6];
+    }
+    if (!(P2 >= EPS)) {
+      rv[0] = 0; rv[1] = 0;
+      if (jac) { jp[0] = 0; jp[1] = 0; jp[2] = 0; jp[3] = 0; jp[4] = 0; jp[5] = 0; }
+      return;
+    }
+    const co = tC[t], model = tM[t];
+    const iz = 1 / P2, u = P0 * iz, v = P1 * iz;
+    const r2 = u * u + v * v;
+    let fx: number, fy: number, cx: number, cy: number, g = 1, gu = 0, gv = 0;
+    if (model === CameraModel.SimpleRadial) {
+      fx = fy = params[co]; cx = params[co + 1]; cy = params[co + 2];
+      const k1 = params[co + 3]; g = 1 + k1 * r2; gu = 2 * k1 * u; gv = 2 * k1 * v;
+      const du = u * (g - 1), dv = v * (g - 1);
+      rv[0] = fx * (u + du) + cx - tXY[2 * t];
+      rv[1] = fy * (v + dv) + cy - tXY[2 * t + 1];
+    } else {
+      if (model === CameraModel.Pinhole) { fx = params[co]; fy = params[co + 1]; cx = params[co + 2]; cy = params[co + 3]; }
+      else { fx = fy = params[co]; cx = params[co + 1]; cy = params[co + 2]; }
+      if (model === CameraModel.Radial) {
+        const k1 = params[co + 3], k2 = params[co + 4];
+        g = 1 + k1 * r2 + k2 * r2 * r2; gu = 2 * u * (k1 + 2 * k2 * r2); gv = 2 * v * (k1 + 2 * k2 * r2);
+        const du = u * (g - 1), dv = v * (g - 1);
+        rv[0] = fx * (u + du) + cx - tXY[2 * t];
+        rv[1] = fy * (v + dv) + cy - tXY[2 * t + 1];
+      } else {
+        rv[0] = (fx * P0) / P2 + cx - tXY[2 * t];
+        rv[1] = (fy * P1) / P2 + cy - tXY[2 * t + 1];
+      }
+    }
+    if (!jac) return;
+    const a00 = fx * (g + u * gu), a01 = fx * u * gv, a10 = fy * v * gu, a11 = fy * (g + v * gv);
+    const du0 = iz, du2 = -u * iz, dv1 = iz, dv2 = -v * iz;
+    const A0 = a00 * du0, A1 = a01 * dv1, A2 = a00 * du2 + a01 * dv2, A3 = a10 * du0, A4 = a11 * dv1, A5 = a10 * du2 + a11 * dv2;
+    jp[0] = A0 * Mf[m] + A1 * Mf[m + 3] + A2 * Mf[m + 6];
+    jp[1] = A0 * Mf[m + 1] + A1 * Mf[m + 4] + A2 * Mf[m + 7];
+    jp[2] = A0 * Mf[m + 2] + A1 * Mf[m + 5] + A2 * Mf[m + 8];
+    jp[3] = A3 * Mf[m] + A4 * Mf[m + 3] + A5 * Mf[m + 6];
+    jp[4] = A3 * Mf[m + 1] + A4 * Mf[m + 4] + A5 * Mf[m + 7];
+    jp[5] = A3 * Mf[m + 2] + A4 * Mf[m + 5] + A5 * Mf[m + 8];
+  };
+  // Observations of held points are left out of the problem (bundleLayout's included); their
+  // residuals see only held parameters, so their cost is the same at every state.
+  let fixedCost = 0;
+  {
+    const r = [0, 0];
+    for (let k = 0; k < no; k++) {
+      if (L.included[k]) continue;
+      observe(p, k, frames, params, points, r);
+      lossRho(loss, lossScale, r[0] * r[0] + r[1] * r[1], rho);
+      fixedCost += 0.5 * rho[0];
+    }
+  }
+  const scaleP = new Float64Array(3 * np).fill(1);
+  // The state's sums: H and b of the scaled problem (undamped), the squared column norms of the
+  // scaled Jacobian (the LM diagonal before clamping) and the tangent gradient.
+  const H0 = new Float64Array(9 * np), bP = new Float64Array(3 * np), cN = new Float64Array(3 * np), gP = new Float64Array(3 * np);
+  // The sums of point j from its residuals and Jacobians (stored at t), as solveBundleCpu forms
+  // them: per observation in observation order, from zero.
+  const pointSums = (j: number) => {
+    const q = 3 * j, h9 = 9 * j, s0 = scaleP[q], s1 = scaleP[q + 1], s2 = scaleP[q + 2];
+    let c0 = 0, c1 = 0, c2 = 0, g0 = 0, g1 = 0, g2 = 0, b0 = 0, b1 = 0, b2 = 0;
+    let h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0;
+    for (let t = start[j], e = start[j + 1]; t < e; t++) {
+      const a = 6 * t, R0 = R[2 * t], R1 = R[2 * t + 1];
+      const J0 = JP[a], J1 = JP[a + 1], J2 = JP[a + 2], J3 = JP[a + 3], J4 = JP[a + 4], J5 = JP[a + 5];
+      c0 += (J0 * J0 + J3 * J3) * (s0 * s0);
+      c1 += (J1 * J1 + J4 * J4) * (s1 * s1);
+      c2 += (J2 * J2 + J5 * J5) * (s2 * s2);
+      g0 -= J0 * R0 + J3 * R1;
+      g1 -= J1 * R0 + J4 * R1;
+      g2 -= J2 * R0 + J5 * R1;
+      const p00 = J0 * s0, p10 = J3 * s0, p01 = J1 * s1, p11 = J4 * s1, p02 = J2 * s2, p12 = J5 * s2;
+      b0 += p00 * R0 + p10 * R1;
+      h0 += p00 * J0 * s0 + p10 * J3 * s0;
+      h1 += p00 * J1 * s1 + p10 * J4 * s1;
+      h2 += p00 * J2 * s2 + p10 * J5 * s2;
+      b1 += p01 * R0 + p11 * R1;
+      h3 += p01 * J0 * s0 + p11 * J3 * s0;
+      h4 += p01 * J1 * s1 + p11 * J4 * s1;
+      h5 += p01 * J2 * s2 + p11 * J5 * s2;
+      b2 += p02 * R0 + p12 * R1;
+      h6 += p02 * J0 * s0 + p12 * J3 * s0;
+      h7 += p02 * J1 * s1 + p12 * J4 * s1;
+      h8 += p02 * J2 * s2 + p12 * J5 * s2;
+    }
+    cN[q] = c0; cN[q + 1] = c1; cN[q + 2] = c2;
+    gP[q] = g0; gP[q + 1] = g1; gP[q + 2] = g2;
+    bP[q] = b0; bP[q + 1] = b1; bP[q + 2] = b2;
+    H0[h9] = h0; H0[h9 + 1] = h1; H0[h9 + 2] = h2; H0[h9 + 3] = h3; H0[h9 + 4] = h4;
+    H0[h9 + 5] = h5; H0[h9 + 6] = h6; H0[h9 + 7] = h7; H0[h9 + 8] = h8;
+  };
+  // Residuals and Jacobians at `points`, and with `withSums` the sums; returns the cost.
+  const evaluate = (withSums: boolean) => {
+    const te = performance.now();
+    for (let j = 0; j < np; j++) {
+      const e = start[j + 1];
+      let t = start[j];
+      if (t === e) continue;
+      const X0 = points[3 * j], X1 = points[3 * j + 1], X2 = points[3 * j + 2];
+      for (; t < e; t++) {
+        project(t, X0, X1, X2, true);
+        const r0 = rv[0], r1 = rv[1], sq = r0 * r0 + r1 * r1;
+        if (trivial) { rho[0] = sq; rho[1] = 1; } else lossRho(loss, lossScale, sq, rho);
+        termK[order[t]] = 0.5 * rho[0];
+        const sr = Math.sqrt(rho[1]), a = 6 * t;
+        R[2 * t] = sr * r0; R[2 * t + 1] = sr * r1;
+        JP[a] = sr * jp[0]; JP[a + 1] = sr * jp[1]; JP[a + 2] = sr * jp[2];
+        JP[a + 3] = sr * jp[3]; JP[a + 4] = sr * jp[4]; JP[a + 5] = sr * jp[5];
+      }
+      if (withSums) pointSums(j);
+    }
+    let cost = 0;
+    for (let k = 0; k < no; k++) if (L.included[k]) cost += termK[k];
+    tEval += performance.now() - te;
+    return cost;
+  };
+  const sums = () => {
+    const ta = performance.now();
+    for (let j = 0; j < np; j++) if (start[j] !== start[j + 1]) pointSums(j);
+    tAsm += performance.now() - ta;
+  };
+  const candidateCost = (X: Float64Array) => {
+    const te = performance.now();
+    for (let j = 0; j < np; j++) {
+      const e = start[j + 1];
+      let t = start[j];
+      if (t === e) continue;
+      const X0 = X[3 * j], X1 = X[3 * j + 1], X2 = X[3 * j + 2];
+      for (; t < e; t++) {
+        project(t, X0, X1, X2, false);
+        const sq = rv[0] * rv[0] + rv[1] * rv[1];
+        if (trivial) termK[order[t]] = 0.5 * sq;
+        else { lossRho(loss, lossScale, sq, rho); termK[order[t]] = 0.5 * rho[0]; }
+      }
+    }
+    let reduced = 0;
+    for (let k = 0; k < no; k++) if (L.included[k]) reduced += termK[k];
+    tEval += performance.now() - te;
+    return reduced;
+  };
+  const gradientMax = () => {
+    let dmax = 0;
+    for (let j = 0; j < np; j++) {
+      if (pointConstant[j]) continue;
+      for (let e = 0; e < 3; e++) { const a = points[3 * j + e]; dmax = Math.max(dmax, Math.abs(a - (a + gP[3 * j + e]))); }
+    }
+    return dmax;
+  };
+
+  let cost = evaluate(!p.jacobiScaling);
+  const initialCost = cost + fixedCost;
+  if (p.jacobiScaling) {
+    // Squared column norms of the unscaled Jacobian (the scaling still one), then the scaling.
+    sums();
+    for (let i = 0; i < 3 * np; i++) scaleP[i] = 1 / (1 + Math.sqrt(cN[i]));
+    sums();
+  }
+  let radius = p.initialRadius, decreaseFactor = 2, reuseDiagonal = false;
+  const diagP = new Float64Array(3 * np);
+  let iterations = 0, successful = 1, invalid = 0, oneSuccess = false;
+  let termination: Termination = Termination.NoConvergence, message = "maximum iterations";
+  let lastSuccessful = true;
+  let gMax = gradientMax();
+  const Hinv = new Float64Array(9 * np), yP = new Float64Array(3 * np), nx = new Float64Array(points.length);
+
+  for (;;) {
+    if (iterations >= p.maxIterations) { termination = Termination.NoConvergence; message = "maximum iterations"; break; }
+    if (lastSuccessful && gMax <= p.gradientTolerance) { termination = Termination.Convergence; message = `gradient tolerance (${gMax.toExponential(3)})`; break; }
+    if (radius < p.minRadius) { termination = Termination.Convergence; message = "minimum trust region radius"; break; }
+    iterations++;
+    const ta = performance.now();
+    if (!reuseDiagonal) for (let i = 0; i < 3 * np; i++) diagP[i] = Math.min(p.maxDiagonal, Math.max(p.minDiagonal, cN[i]));
+    reuseDiagonal = true;
+    let ok = true;
+    for (let j = 0; j < np; j++) {
+      if (pointConstant[j]) continue;
+      // inverse3 of the damped block, its arithmetic inline.
+      const h = 9 * j;
+      const a00 = H0[h] + diagP[3 * j] / radius, a01 = H0[h + 1], a02 = H0[h + 2];
+      const a11 = H0[h + 4] + diagP[3 * j + 1] / radius, a12 = H0[h + 5], a22 = H0[h + 8] + diagP[3 * j + 2] / radius;
+      const c00 = a11 * a22 - a12 * a12, c01 = a02 * a12 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+      const det = a00 * c00 + a01 * c01 + a02 * c02;
+      if (!(Math.abs(det) > 0) || !Number.isFinite(det)) { ok = false; break; }
+      const i11 = a00 * a22 - a02 * a02, i12 = a01 * a02 - a00 * a12, i22 = a00 * a11 - a01 * a01;
+      Hinv[h] = c00 / det; Hinv[h + 1] = c01 / det; Hinv[h + 2] = c02 / det;
+      Hinv[h + 3] = c01 / det; Hinv[h + 4] = i11 / det; Hinv[h + 5] = i12 / det;
+      Hinv[h + 6] = c02 / det; Hinv[h + 7] = i12 / det; Hinv[h + 8] = i22 / det;
+    }
+    tAsm += performance.now() - ta;
+    let model = 0, finite = ok;
+    if (ok) {
+      for (let j = 0; j < np; j++) {
+        if (pointConstant[j]) { yP[3 * j] = 0; yP[3 * j + 1] = 0; yP[3 * j + 2] = 0; continue; }
+        const v0 = bP[3 * j], v1 = bP[3 * j + 1], v2 = bP[3 * j + 2], h = 9 * j;
+        yP[3 * j] = Hinv[h] * v0 + Hinv[h + 1] * v1 + Hinv[h + 2] * v2;
+        yP[3 * j + 1] = Hinv[h + 3] * v0 + Hinv[h + 4] * v1 + Hinv[h + 5] * v2;
+        yP[3 * j + 2] = Hinv[h + 6] * v0 + Hinv[h + 7] * v1 + Hinv[h + 8] * v2;
+      }
+      for (let i = 0; i < 3 * np; i++) finite &&= Number.isFinite(yP[i]);
+      if (finite) {
+        for (let j = 0; j < np; j++) {
+          const e = start[j + 1];
+          let t = start[j];
+          if (t === e) continue;
+          const q = 3 * j, s0 = scaleP[q], s1 = scaleP[q + 1], s2 = scaleP[q + 2], z0 = yP[q], z1 = yP[q + 1], z2 = yP[q + 2];
+          for (; t < e; t++) {
+            const a = 6 * t;
+            let m0 = 0, m1 = 0;
+            m0 -= JP[a] * s0 * z0; m1 -= JP[a + 3] * s0 * z0;
+            m0 -= JP[a + 1] * s1 * z1; m1 -= JP[a + 4] * s1 * z1;
+            m0 -= JP[a + 2] * s2 * z2; m1 -= JP[a + 5] * s2 * z2;
+            termK[order[t]] = m0 * (R[2 * t] + m0 / 2) + m1 * (R[2 * t + 1] + m1 / 2);
+          }
+        }
+        for (let k = 0; k < no; k++) if (L.included[k]) model -= termK[k];
+      }
+    }
+    if (!finite || !(model > 0)) {
+      if (++invalid >= p.maxInvalidSteps) { termination = Termination.Failure; message = "too many consecutive invalid steps"; break; }
+      radius /= decreaseFactor; decreaseFactor *= 2; reuseDiagonal = true;
+      lastSuccessful = false;
+      log?.(`points ${iterations}: invalid step (model ${model.toExponential(3)}), radius ${radius.toExponential(2)}`);
+      continue;
+    }
+    invalid = 0;
+    nx.set(points);
+    for (let j = 0; j < np; j++) {
+      if (pointConstant[j]) continue;
+      for (let e = 0; e < 3; e++) nx[3 * j + e] = points[3 * j + e] + -yP[3 * j + e] * scaleP[3 * j + e];
+    }
+    const cand = candidateCost(nx);
+    const candCost = Number.isFinite(cand) ? cand : Number.MAX_VALUE;
+    if (oneSuccess) {
+      let xx = 0, dd = 0;
+      for (let j = 0; j < np; j++) {
+        if (pointConstant[j]) continue;
+        for (let e = 0; e < 3; e++) { const a = points[3 * j + e], d = a - nx[3 * j + e]; xx += a * a; dd += d * d; }
+      }
+      if (Math.sqrt(dd) <= p.parameterTolerance * (Math.sqrt(xx) + p.parameterTolerance)) { termination = Termination.Convergence; message = "parameter tolerance"; break; }
+    }
+    if (Math.abs(cost - candCost) <= p.functionTolerance * cost) { termination = Termination.Convergence; message = "function tolerance"; break; }
+    const quality = candCost >= Number.MAX_VALUE ? -Number.MAX_VALUE : (cost - candCost) / model;
+    if (quality > p.minRelativeDecrease) {
+      points.set(nx);
+      cost = evaluate(true);
+      gMax = gradientMax();
+      successful++; oneSuccess = true; lastSuccessful = true;
+      radius = Math.min(p.maxRadius, radius / Math.max(1 / 3, 1 - (2 * quality - 1) ** 3));
+      decreaseFactor = 2; reuseDiagonal = false;
+    } else {
+      lastSuccessful = false;
+      radius /= decreaseFactor; decreaseFactor *= 2; reuseDiagonal = true;
+    }
+    log?.(`points ${iterations}: cost ${(cost + fixedCost).toExponential(9)}, candidate ${(candCost + fixedCost).toExponential(9)}, ratio ${quality.toExponential(3)}, radius ${radius.toExponential(3)}, |g| ${gMax.toExponential(3)}`);
+  }
+  p.points.set(points);
+  let residuals = 0;
+  for (let k = 0; k < no; k++) residuals += 2 * L.included[k];
+  return {
+    termination, message, initialCost, finalCost: cost + fixedCost, iterations, successful, residuals,
+    seconds: { total: (performance.now() - t0) / 1000, evaluate: tEval / 1000, assemble: tAsm / 1000, solve: 0 },
+  };
+}

@@ -1,6 +1,6 @@
 // The external bundle adjustment solver of the JSPI workers: WebGPU where the worker has an
 // adapter and the problem has a supported form; otherwise it declines and Ceres solves it.
-import { readBundleProblem, solveBundleCpu, writeBundleSolution } from "./bundle-adjustment.js";
+import { bundlePointsOnly, readBundleProblem, solveBundleCpu, solvePointsCpu, writeBundleSolution } from "./bundle-adjustment.js";
 import { bundleGpuUnsupported, prepareBundleGpu, solveBundleGpu } from "./bundle-adjustment-gpu.js";
 import { gpuDevice } from "./positioning-worker.js";
 const termination = ["CONVERGENCE", "NO_CONVERGENCE", "FAILURE"];
@@ -26,6 +26,17 @@ export async function solveBundleInWorker(m, descriptor, log, mode = 1) {
     if (mode === 2) {
         const r = solveBundleCpu(p);
         log(`${head}, on the CPU: ${describe(r)}`);
+        if (r.termination === 2 || !Number.isFinite(r.finalCost))
+            return false;
+        writeBundleSolution(m, descriptor, p, r);
+        return true;
+    }
+    // Points only (every frame and camera held, as in retriangulation): each point is its own 3 x 3
+    // system, solved in double precision with Ceres' steps; points drifting to infinity on a
+    // degenerate track stay finite there, as in Ceres.
+    if (bundlePointsOnly(p)) {
+        const r = solvePointsCpu(p);
+        log(`${head}, points only on the CPU: ${describe(r)}`);
         if (r.termination === 2 || !Number.isFinite(r.finalCost))
             return false;
         writeBundleSolution(m, descriptor, p, r);

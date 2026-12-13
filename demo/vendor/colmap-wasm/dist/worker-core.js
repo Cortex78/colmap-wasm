@@ -25,9 +25,9 @@ function check(m, r) {
         throw new Error(m.UTF8ToString(m._cw_error()));
     return r;
 }
-async function extract(m, data, maskData, id) {
-    const full = await pixels(data);
-    const img = await siftImage(data, full);
+async function extract(m, data, maskData, id, alpha = "ignore") {
+    const full = await pixels(data, undefined, undefined, alpha);
+    const img = await siftImage(data, full, alpha);
     const ptr = at(m._malloc(img.rgb.length));
     if (!ptr)
         throw new Error("out of memory");
@@ -149,7 +149,7 @@ async function handle(module, ev) {
         const m = await module;
         const req = ev.data;
         if (req.kind === "extract") {
-            const r = await extract(m, req.data, req.mask, req.id);
+            const r = await extract(m, req.data, req.mask, req.id, req.alpha ?? "ignore");
             post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer, ...(r.colorSamples ? [r.colorSamples.buffer] : [])]);
         }
         else {

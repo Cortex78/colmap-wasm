@@ -36,9 +36,9 @@ export async function hasAlpha(data) {
     return false;
 }
 /**
- * The colour channels as stored, not multiplied by alpha, with alpha set to 255: COLMAP reads with
- * OpenImageIO's oiio:UnassociatedAlpha and keeps RGB (Bitmap::Read), where a 2D canvas premultiplies.
- * Through WebGL, whose upload can leave alpha unpremultiplied; rows top first.
+ * RGBA as stored, the colour channels not multiplied by alpha: COLMAP reads with OpenImageIO's
+ * oiio:UnassociatedAlpha and keeps RGB (Bitmap::Read), where a 2D canvas premultiplies. Through
+ * WebGL, whose upload can leave alpha unpremultiplied; rows top first.
  */
 function straightRgba(bmp) {
     const W = bmp.width, H = bmp.height;
@@ -59,18 +59,33 @@ function straightRgba(bmp) {
     gl.deleteFramebuffer(fb);
     gl.deleteTexture(tex);
     gl.getExtension("WEBGL_lose_context")?.loseContext();
-    for (let i = 3; i < out.length; i += 4)
-        out[i] = 255;
     return out;
 }
-export async function pixels(data, width, height) {
+/**
+ * The image as feature extraction sees it, RGBA with alpha 255, at its own size or reduced to
+ * width x height. An image with an alpha channel: its colours as stored ("ignore"), or composited
+ * over black with its alpha kept aside at full size for the keypoint mask ("mask").
+ */
+export async function pixels(data, width, height, alpha = "ignore") {
     let bmp = await createImageBitmap(data, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
     if (await hasAlpha(data)) {
-        const W0 = bmp.width, H0 = bmp.height, straight = straightRgba(bmp);
+        const W0 = bmp.width, H0 = bmp.height, px = straightRgba(bmp);
         bmp.close();
+        let a;
+        if (alpha === "mask") {
+            a = new Uint8Array(W0 * H0);
+            for (let i = 0; i < a.length; i++) {
+                const v = px[4 * i + 3];
+                a[i] = v;
+                for (let c = 0; c < 3; c++)
+                    px[4 * i + c] = Math.round((px[4 * i + c] * v) / 255);
+            }
+        }
+        for (let i = 3; i < px.length; i += 4)
+            px[i] = 255;
         if ((width ?? W0) === W0 && (height ?? H0) === H0)
-            return { data: straight, W: W0, H: H0 };
-        bmp = await createImageBitmap(new ImageData(straight, W0, H0));
+            return { data: px, W: W0, H: H0, alpha: a };
+        bmp = await createImageBitmap(new ImageData(px, W0, H0));
     }
     const W = width ?? bmp.width, H = height ?? bmp.height;
     const ctx = new OffscreenCanvas(W, H).getContext("2d", { willReadFrequently: true });
@@ -80,10 +95,10 @@ export async function pixels(data, width, height) {
     return { data: ctx.getImageData(0, 0, W, H).data, W, H };
 }
 /** The image SIFT sees: reduced to COLMAP's max size when larger, as RGBA and RGB. */
-export async function siftImage(data, full) {
+export async function siftImage(data, full, alpha = "ignore") {
     const { W, H } = full;
     const s = Math.min(1, MAX_IMAGE_SIZE / Math.max(W, H));
-    const img = s < 1 ? await pixels(data, Math.round(W * s), Math.round(H * s)) : full;
+    const img = s < 1 ? await pixels(data, Math.round(W * s), Math.round(H * s), alpha) : full;
     const rgb = new Uint8Array(img.W * img.H * 3);
     for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
         rgb[i] = img.data[j];
@@ -95,7 +110,8 @@ export async function siftImage(data, full) {
 /**
  * The features of `n` keypoints found on `img` (COLMAP FeatureKeypoint rows and uint8 descriptors):
  * keypoints scaled back to the full image (ScaleKeypoints), masked (MaskFeatures: keypoints on 0
- * pixels dropped), with the colour under each and its bilinear samples for the model's points.
+ * pixels dropped; with alpha "mask", those on pixels that are not fully opaque too), with the colour
+ * under each and its bilinear samples for the model's points.
  */
 export async function finishFeatures(full, img, kp, desc, n, maskData) {
     const { W, H } = full;
@@ -116,6 +132,8 @@ export async function finishFeatures(full, img, kp, desc, n, maskData) {
     for (let i = 0; i < n; i++) {
         const x = Math.trunc(kp[6 * i]), y = Math.trunc(kp[6 * i + 1]);
         if (mask && (x < 0 || y < 0 || x >= W || y >= H || mask[(y * W + x) * 4] === 0))
+            continue;
+        if (full.alpha && (x < 0 || y < 0 || x >= W || y >= H || full.alpha[y * W + x] < 255))
             continue;
         keep.push(i);
     }

@@ -173,7 +173,7 @@ function strongest(f, n) {
 export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive', verify = 'auto', partners = 8, retrieval = 'auto', siftSize = null, maxFeatures = null, memory64 = 'auto', maxTracks = null, variant = 'auto', threads = null,
   positioningSolver = 'iterative_schur', positioningOrdering = false, verbose = false, positioning = 'auto', centreSolve = 'gpu', pairWorkers = 'auto',
   bundleAdjustment = 'auto', cameraModel = null, mapper = 'glomap', sift = 'gpu', features: given = null, workers = null, seed = 0, signal = null,
-  onProgress = null, onLog = null } = {}) {
+  alpha = 'ignore', onProgress = null, onLog = null } = {}) {
   if (photos.length < 2) throw new Error(`Reconstruction needs at least two photos; this folder has ${photos.length}.`);
   // mapper 'glomap': PERF-GS's front end (pipeline.py): a SIMPLE_RADIAL camera per photo as colmap feature_extractor
   // makes them, `glomap mapper` (GLOMAP 1.2.0) on the verified database, then colmap image_undistorter. It needs the
@@ -192,7 +192,10 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   // sift 'gpu': SiftGPU's CUDA path in WGSL, as feature_extractor runs on a CUDA machine (PERF-GS's default); 'cpu':
   // COLMAP's CPU SIFT in WebAssembly, identical to native's CPU run.
   if (sift === 'gpu' && !navigator.gpu) sift = 'cpu';
-  const featureOptions = { workers: workers ?? (sift === 'gpu' ? 2 : await workerCount(photos[0][1])), sift, signal, onProgress: (done, total) => onProgress?.({ stage: 'features', done, total }) };
+  // alpha 'ignore' (COLMAP, PERF-GS): a photo's alpha channel is dropped and its colours are used as stored. 'mask':
+  // SIFT sees each photo composited over black and keeps no keypoint where it is not fully opaque, and the undistorted
+  // photos keep their alpha, for training against it (w_alpha, alpha_premultiply).
+  const featureOptions = { workers: workers ?? (sift === 'gpu' ? 2 : await workerCount(photos[0][1])), sift, alpha, signal, onProgress: (done, total) => onProgress?.({ stage: 'features', done, total }) };
   // A failed mapping hands its features back on the error (error.features), so that a retry can skip SIFT.
   const found = given ?? (siftSize ? await extractReduced(images, siftSize, featureOptions) : await extractFeatures(images, featureOptions));
   const features = maxFeatures ? found.map(f => strongest(f, maxFeatures)) : found;
@@ -255,7 +258,7 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   let model, files = new Map(), undistorted = null;
   if (/radial/.test(cameraModel)) {
     const t = performance.now();
-    undistorted = await undistortScene(photos, rec, features, signal);
+    undistorted = await undistortScene(photos, rec, features, signal, alpha === 'mask');
     model = undistorted.model;
     for (const [name, data] of undistorted.images) files.set('images/' + name, data);
     onLog?.(`undistorted ${undistorted.images.size} photos into PINHOLE cameras in ${((performance.now() - t) / 1000).toFixed(1)} s`);
@@ -274,7 +277,7 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
  * colmap image_undistorter on the registered photos (UndistortCameraOptions defaults, bilinear warp, JPEG at quality 100 as
  * COLMAP writes it, PNG kept PNG): the undistorted photos and the model with PINHOLE cameras and keypoints moved into them.
  */
-async function undistortScene(photos, rec, features, signal) {
+async function undistortScene(photos, rec, features, signal, keepAlpha = false) {
   const images = new Map(), und = new Map(), jobs = [];
   // A shared camera stays one camera, as COLMAP's undistorter writes it (PERF-GS fits the lens only on a model with one).
   const shared = !rec.images.some(im => im.registered && im.camera), sharedPin = shared ? undistortCamera(rec.camera) : null;
@@ -298,7 +301,7 @@ async function undistortScene(photos, rec, features, signal) {
         out[k] = await new Promise((resolve, reject) => {
           w.onmessage = ({ data }) => (data.error ? reject(new Error(`undistorting ${name}: ${data.error}`)) : resolve(data.out));
           w.onerror = e => reject(new Error(`undistorting ${name}: ${e.message || 'the worker stopped'}`));
-          w.postMessage({ id: k, name, blob, cam, pin });
+          w.postMessage({ id: k, name, blob, cam, pin, keepAlpha });
         });
       }
     })()));

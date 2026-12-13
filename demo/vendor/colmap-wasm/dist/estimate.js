@@ -92,7 +92,7 @@ export async function extractFeatures(images, options = {}) {
         await Promise.all(workers.map(async (w) => {
             while (next < images.length) {
                 const id = next++;
-                const m = await request(w, { kind: "extract", id, data: imageData(images[id]), mask: masks?.[id] ?? undefined }, undefined, signal);
+                const m = await request(w, { kind: "extract", id, data: imageData(images[id]), mask: masks?.[id] ?? undefined, alpha: options.alpha === "mask" ? "mask" : undefined }, undefined, signal);
                 const { kind: _k, id: _i, ...features } = m;
                 results[id] = features;
                 onProgress?.(++done, images.length);

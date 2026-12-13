@@ -109,6 +109,13 @@ def main(demo, out_path):
     page = page.replace('<script src="coi.js"></script>\n', "")
     m = re.search(r'<script type="module">\n(.*?)</script>', page, re.S)
     inline = m.group(1).replace("location.href", json.dumps(BASE + "index.html"))
+    # Saving: the artifact runtime's downloads capability where it exists, else a plain download.
+    wait = "  for (let i = 0; i < 100 && !window.claude?.use; i++) await new Promise(r => setTimeout(r, 100));\n"
+    use = "  try { S.downloads = window.claude?.use ? await window.claude.use('downloads') : null; } catch { S.downloads = null; }\n"
+    for piece in (wait, use):
+        if piece not in inline:
+            raise SystemExit("index.html: the saving code changed; update build_standalone.py")
+    inline = inline.replace(wait, "").replace(use, SAVE)
     page = page[:m.start()] + "@@VFS@@" + page[m.end():]
 
     modules = {p for p in files if p.endswith(".js")}
@@ -150,6 +157,13 @@ def main(demo, out_path):
 # secure context nor allowed to load modules. Each worker receives the module sources and the files as
 # its first message, makes blob: URLs of its own, and imports its entry module; the messages the page
 # posts meanwhile wait and are delivered after it.
+SAVE = r"""  S.downloads = { save: async ({ filename, data }) => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename;
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 120000);
+    return { status: 'saved' };
+  } };
+"""
+
 BOOT = r"""
 (async () => {
   const BASE = @@BASE@@, GRAPH = @@GRAPH@@, ORDER = @@ORDER@@;

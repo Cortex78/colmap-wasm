@@ -11,7 +11,7 @@ R=${COLMAP_WASM_DIR:?set COLMAP_WASM_DIR}; H=$(cd "$(dirname "$0")" && pwd); S=$
 W64=OFF; MEM=""; TAG=""; THR=OFF
 if [ "${WASM64:-0}" = 1 ]; then W64=ON; MEM="-sMEMORY64=1"; TAG=64; fi
 if [ "${SIMD:-0}" = 1 ]; then MEM="$MEM -msimd128"; TAG="$TAG-simd"; fi
-if [ "${SIMD:-0}" = 2 ]; then MEM="$MEM -msimd128 -msse4.2"; TAG="$TAG-sse"; fi
+if [ "${SIMD:-0}" = 2 ]; then MEM="$MEM -msimd128 -msse4.2 -I$H/sse-compat"; TAG="$TAG-sse"; fi
 if [ "${THREADS:-0}" = 1 ]; then MEM="$MEM -pthread"; TAG="$TAG-mt"; THR=ON; fi
 # JSPI=1: native wasm exceptions and JavaScript Promise Integration (an external positioning solver).
 EH="-fexceptions"; JSP=OFF

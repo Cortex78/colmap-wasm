@@ -5,9 +5,7 @@
 
 import type { ColmapModule } from "../wasm/colmap.mjs";
 import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
-
-/** COLMAP's default SIFT max image size (`FeatureExtractionOptions::EffMaxImageSize`). */
-const MAX_IMAGE_SIZE = 3200;
+import { finishFeatures, pixels, siftImage } from "./feature-image.ts";
 
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 const describe = (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
@@ -37,31 +35,12 @@ function check(m: ColmapModule, r: number) {
   return r;
 }
 
-async function pixels(data: Blob, width?: number, height?: number) {
-  const bmp = await createImageBitmap(data, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
-  const W = width ?? bmp.width, H = height ?? bmp.height;
-  const ctx = new OffscreenCanvas(W, H).getContext("2d", { willReadFrequently: true })!;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(bmp, 0, 0, W, H);
-  bmp.close();
-  return { data: ctx.getImageData(0, 0, W, H).data, W, H };
-}
-
 async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, id: number): Promise<FeaturesMessage> {
   const full = await pixels(data);
-  const { W, H } = full;
-  // Large images are reduced to COLMAP's max size, and the keypoints scaled back (ScaleKeypoints).
-  const s = Math.min(1, MAX_IMAGE_SIZE / Math.max(W, H));
-  const img = s < 1 ? await pixels(data, Math.round(W * s), Math.round(H * s)) : full;
-  const rgb = new Uint8Array(img.W * img.H * 3);
-  for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
-    rgb[i] = img.data[j];
-    rgb[i + 1] = img.data[j + 1];
-    rgb[i + 2] = img.data[j + 2];
-  }
-  const ptr = at(m._malloc(rgb.length));
+  const img = await siftImage(data, full);
+  const ptr = at(m._malloc(img.rgb.length));
   if (!ptr) throw new Error("out of memory");
-  m.HEAPU8.set(rgb, ptr);
+  m.HEAPU8.set(img.rgb, ptr);
   let n: number;
   try {
     n = check(m, m._cw_extract(ptr, img.W, img.H));
@@ -70,55 +49,7 @@ async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, 
   }
   const kp = m.HEAPF32.slice(at(m._cw_keypoints()) / 4, at(m._cw_keypoints()) / 4 + n * 6);
   const desc = m.HEAPU8.slice(at(m._cw_descriptors()), at(m._cw_descriptors()) + n * 128);
-  if (s < 1) {
-    const sx = W / img.W, sy = H / img.H;
-    for (let i = 0; i < n; i++) {
-      const k = 6 * i;
-      kp[k] *= sx;
-      kp[k + 1] *= sy;
-      kp[k + 2] *= sx;
-      kp[k + 3] *= sy;
-      kp[k + 4] *= sx;
-      kp[k + 5] *= sy;
-    }
-  }
-  // Masks as in COLMAP's MaskFeatures: drop keypoints on 0 pixels.
-  const mask = maskData ? (await pixels(maskData, W, H)).data : null;
-  const keep: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const x = Math.trunc(kp[6 * i]), y = Math.trunc(kp[6 * i + 1]);
-    if (mask && (x < 0 || y < 0 || x >= W || y >= H || mask[(y * W + x) * 4] === 0)) continue;
-    keep.push(i);
-  }
-  const out = {
-    keypoints: new Float32Array(keep.length * 6),
-    descriptors: new Uint8Array(keep.length * 128),
-    colors: new Uint8Array(keep.length * 3),
-    colorSamples: new Float32Array(keep.length * 3),
-  };
-  const px = full.data;
-  keep.forEach((i, k) => {
-    out.keypoints.set(kp.subarray(6 * i, 6 * i + 6), 6 * k);
-    out.descriptors.set(desc.subarray(128 * i, 128 * i + 128), 128 * k);
-    const x = Math.min(W - 1, Math.max(0, Math.floor(kp[6 * i]))), y = Math.min(H - 1, Math.max(0, Math.floor(kp[6 * i + 1])));
-    const p = (y * W + x) * 4;
-    out.colors.set([px[p], px[p + 1], px[p + 2]], 3 * k);
-    // As Reconstruction::ExtractColorsForAllImages samples it (Bitmap::InterpolateBilinear at
-    // (x - 0.5, y - 0.5), FreeImage's bottom-up rows: valid for 0 <= x' < W - 1, 0 < y' <= H - 1).
-    const xs = kp[6 * i] - 0.5, ys = kp[6 * i + 1] - 0.5;
-    const iy = H - 1 - ys, x0 = Math.floor(xs), b0 = Math.floor(iy);
-    if (x0 < 0 || x0 + 1 >= W || b0 < 0 || b0 + 1 >= H) {
-      out.colorSamples.fill(NaN, 3 * k, 3 * k + 3);
-      return;
-    }
-    const dx = xs - x0, dy = iy - b0, r0 = H - 1 - b0, r1 = r0 - 1;  // bottom-up rows b0, b0 + 1
-    for (let c = 0; c < 3; c++) {
-      const v0 = (1 - dx) * px[(r0 * W + x0) * 4 + c] + dx * px[(r0 * W + x0 + 1) * 4 + c];
-      const v1 = (1 - dx) * px[(r1 * W + x0) * 4 + c] + dx * px[(r1 * W + x0 + 1) * 4 + c];
-      out.colorSamples[3 * k + c] = Math.fround((1 - dy) * v0 + dy * v1);
-    }
-  });
-  return { kind: "features", id, width: W, height: H, count: keep.length, ...out };
+  return { kind: "features", id, ...(await finishFeatures(full, img, kp, desc, n, maskData)) };
 }
 
 async function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Promise<MapMessage> {

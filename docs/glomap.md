@@ -52,13 +52,13 @@ Stage times, `glomap.exe` on the workstation's threads against Chrome (relative 
 
 | Stage | `glomap.exe` | Chrome |
 | --- | --- | --- |
-| Relative poses, 12,261 pairs | 21.7 s | 19.6 s |
-| Track establishment | 2.9 s | 7.4 s |
-| Global positioning | 50.6 s | 3.0 s |
-| Bundle adjustment, three rounds | 118.3 s | 17.4 s |
-| Retriangulation | 43.9 s | 119.1 s (Ceres; before the points-only hand-over) |
-| Last bundle adjustments | 191 s | 7.9 s |
-| In all | 430.2 s | 175.7 s |
+| Relative poses, 12,261 pairs | 21.7 s | 19.5 s |
+| Track establishment | 2.9 s | 7.9 s |
+| Global positioning | 50.6 s | 2.8 s |
+| Bundle adjustment, three rounds | 118.3 s | 13.6 s |
+| Retriangulation | 43.9 s | 94.0 s (the points-only adjustments on WebGPU, a few seconds; the rest is COLMAP's triangulation and track completion on one thread) |
+| Last bundle adjustments | 191 s | 7.0 s |
+| In all | 430.2 s | 146.0 s |
 
 Bundle adjustment check on a dumped problem of that run (`ba_6`, after retriangulation: 250 frames, 58,978 points, 512,852 observations): Ceres natively 81 iterations, 1.512534e5 → 1.444595e5; the double-precision reference 81 iterations, 151,253.35596 → 144,459.46333; the WebGPU solver 81 iterations (79 successful), → 144,459.46333 (6e-14 relative), in 4.0 s. GLOMAP's tracks can hold a point twice in one image (10,679 such observations here); the GPU's Schur assembly takes both orders of such a pair in the frame's diagonal block, without which its steps differed from the first iteration.
 
@@ -68,6 +68,7 @@ All three models above, and three of the four other native reference runs (`cpu2
 
 | Truck, 251 photos, Chrome | Pairs verified | Time | Poses against the published model | Points |
 | --- | --- | --- | --- | --- |
-| GLOMAP, partners | 812 | 115.7 s in all: SIFT 20.0 s, matching 13.0 s, GLOMAP 76.4 s, undistortion 4 s | 251 posed, rotation 0.09° median and 0.18° largest, position 0.11 % and 0.45 % | 57,267 |
+| GLOMAP, partners | 812 | 85.9 s in all: SIFT 20.9 s, matching 11.1 s, GLOMAP 51.6 s (retriangulation 19.7 s), undistortion about 4 s | 251 posed, rotation 0.09° median and 0.18° largest, position 0.11 % and 0.45 % | 57,267 |
+| GLOMAP, partners, SIFT on WebGPU (docs/sift-gpu.md) | 814 | SIFT 8.7 s, matching 10.7 s, GLOMAP 52.2 s | 251 posed, rotation 0.087° and 0.17°, position 0.11 % and 0.45 % | 56,248 |
 | GLOMAP with Ceres in WebAssembly, partners | 812 | GLOMAP 1,121 s | the same | 57,271 |
 | COLMAP 4.2.1 global mapper, every pair | 31,375 | verification 417 s, mapper 85 s | 76 cameras turned by about 176° | 60,671 |

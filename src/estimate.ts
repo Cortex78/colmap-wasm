@@ -99,13 +99,20 @@ export interface ExtractOptions {
   signal?: AbortSignal;
   /** The build that extracts (default the wasm32 one; `-simd` is the same SIFT with SIMD). */
   variant?: Variant;
+  /**
+   * "cpu" (default): COLMAP's SIFT in WebAssembly, as `colmap feature_extractor` without a GPU.
+   * "gpu": SiftGPU's CUDA path on WebGPU (src/sift-gpu.ts), as `feature_extractor` with
+   * `use_gpu 1` (PERF-GS's default on a CUDA machine); `workers` defaults to 2 there.
+   */
+  sift?: "cpu" | "gpu";
 }
 
 /** COLMAP SIFT (CPU defaults, as `colmap feature_extractor`) on every image. */
 export async function extractFeatures(images: ImageInput[], options: ExtractOptions = {}): Promise<Features[]> {
   const { masks, onProgress, signal } = options;
-  const n = Math.max(1, Math.min(images.length, options.workers ?? defaultWorkers()));
-  const workers = Array.from({ length: n }, buildWorkers[options.variant ?? ""]);
+  const gpu = options.sift === "gpu";
+  const n = Math.max(1, Math.min(images.length, options.workers ?? (gpu ? 2 : defaultWorkers())));
+  const workers = Array.from({ length: n }, gpu ? () => new Worker(new URL("./sift-gpu-worker.js", import.meta.url), { type: "module" }) : buildWorkers[options.variant ?? ""]);
   const results: Features[] = new Array(images.length);
   let next = 0, done = 0;
   try {

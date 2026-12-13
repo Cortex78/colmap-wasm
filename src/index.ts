@@ -4,7 +4,8 @@ export type { EstimateOptions, EstimateResult, ExtractOptions, MapOptions } from
 export { SiftMatcher } from "./sift-matcher.ts";
 export type { SiftMatchOptions } from "./sift-matcher.ts";
 export { exhaustivePairs, sequentialPairs } from "./pairs.ts";
-export { toColmapBinary, quaternion } from "./colmap-files.ts";
+export { toColmapBinary, quaternion, readColmapBinary, fromColmapModel, pointColor, rotation } from "./colmap-files.ts";
+export type { ColmapModel } from "./colmap-files.ts";
 export type * from "./types.ts";
 export { readProblem, writeSolution, positioningCost, solvePositioningCpu } from "./positioning.ts";
 export type { PositioningProblem, SolveSummary } from "./positioning.ts";

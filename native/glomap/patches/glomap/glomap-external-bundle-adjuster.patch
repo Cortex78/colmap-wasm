@@ -1,5 +1,5 @@
 diff --git a/glomap/estimators/bundle_adjustment.cc b/glomap/estimators/bundle_adjustment.cc
-index 8edffb0..9c2033c 100644
+index 8edffb0..6baab7b 100644
 --- a/glomap/estimators/bundle_adjustment.cc
 +++ b/glomap/estimators/bundle_adjustment.cc
 @@ -23,6 +23,12 @@ bool BundleAdjuster::Solve(std::unordered_map<rig_t, Rig>& rigs,
@@ -15,7 +15,7 @@ index 8edffb0..9c2033c 100644
    // Reset the problem
    Reset();
  
-@@ -316,4 +322,146 @@ void BundleAdjuster::ParameterizeVariables(
+@@ -316,4 +322,154 @@ void BundleAdjuster::ParameterizeVariables(
    }
  }
  
@@ -136,6 +136,8 @@ index 8edffb0..9c2033c 100644
 +    LOG(INFO) << "The external bundle adjuster declined; solving with Ceres";
 +    return false;
 +  }
++  // termination 3: a partial solution (the state after the solver's
++  // successful steps), from which Ceres finishes.
 +  for (size_t f = 0; f < frame_list.size(); ++f) {
 +    Rigid3d& pose = frame_list[f]->RigFromWorld();
 +    std::copy_n(p.frames.data() + 7 * f, 4, pose.rotation.coeffs().data());
@@ -151,6 +153,12 @@ index 8edffb0..9c2033c 100644
 +    Eigen::Vector3d& xyz = tracks.at(point_list[k]).xyz;
 +    std::copy_n(p.points.data() + 3 * k, 3, xyz.data());
 +  }
++  if (p.termination == 3) {
++    LOG(INFO) << "External bundle adjustment stopped after " << p.iterations
++              << " iterations at cost " << p.final_cost << " (from "
++              << p.initial_cost << "); Ceres finishes";
++    return false;
++  }
 +  static const char* const kTermination[3] = {
 +      "CONVERGENCE", "NO_CONVERGENCE", "FAILURE"};
 +  LOG(INFO) << "External bundle adjustment report: Iterations: "
@@ -163,10 +171,10 @@ index 8edffb0..9c2033c 100644
 +
  }  // namespace glomap
 diff --git a/glomap/estimators/bundle_adjustment.h b/glomap/estimators/bundle_adjustment.h
-index 5fdd92f..cb7f1e3 100644
+index 5fdd92f..657cc8f 100644
 --- a/glomap/estimators/bundle_adjustment.h
 +++ b/glomap/estimators/bundle_adjustment.h
-@@ -7,8 +7,48 @@
+@@ -7,8 +7,49 @@
  
  #include <ceres/ceres.h>
  
@@ -205,7 +213,8 @@ index 5fdd92f..cb7f1e3 100644
 +  double min_lm_diagonal = 1e-6;
 +  double max_lm_diagonal = 1e32;
 +  bool jacobi_scaling = true;
-+  // Filled by the solver: 0 convergence, 1 no convergence, 2 failure.
++  // Filled by the solver: 0 convergence, 1 no convergence, 2 failure, 3 a
++  // partial solution (written back; Ceres finishes from it).
 +  int termination = 2;
 +  double initial_cost = 0.0;
 +  double final_cost = 0.0;
@@ -215,18 +224,19 @@ index 5fdd92f..cb7f1e3 100644
  struct BundleAdjusterOptions : public OptimizationBaseOptions {
   public:
    // Flags for which parameters to optimize
-@@ -26,6 +66,10 @@ struct BundleAdjusterOptions : public OptimizationBaseOptions {
+@@ -26,6 +67,11 @@ struct BundleAdjusterOptions : public OptimizationBaseOptions {
    // Constrain the minimum number of views per track
    int min_num_view_per_track = 3;
  
 +  // Solver used in place of Ceres when set, for problems whose images all have
 +  // trivial frames. Returns false to decline: Ceres then solves the problem.
++  // A partial solution (termination 3) is kept and Ceres finishes from it.
 +  std::function<bool(BundleAdjustmentProblem&)> external_solver;
 +
    BundleAdjusterOptions() : OptimizationBaseOptions() {
      thres_loss_function = 1.;
      solver_options.max_num_iterations = 200;
-@@ -54,6 +98,14 @@ class BundleAdjuster {
+@@ -54,6 +100,14 @@ class BundleAdjuster {
    // Reset the problem
    void Reset();
  

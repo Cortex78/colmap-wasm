@@ -141,7 +141,7 @@ bool AdjustExternally(glomap::BundleAdjustmentProblem& p) {
       addr(p.camera_model.data()), addr(p.camera_offset.data()), addr(p.camera_params.data()),
       addr(p.camera_variable.data()), addr(p.points.data()), addr(p.point_constant.data()),
       addr(p.obs_frame.data()), addr(p.obs_camera.data()), addr(p.obs_point.data()), addr(p.obs_xy.data()),
-      -1, 0, 0, 0};
+      -2, 0, 0, 0};  // -2: a partial solution (termination 3) is taken
   if (gl_ba_js(desc) != 1) return false;
   p.termination = static_cast<int>(desc[32]);
   p.initial_cost = desc[33];

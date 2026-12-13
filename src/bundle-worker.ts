@@ -18,6 +18,9 @@ const describe = (r: BundleSummary) =>
  * the CPU, 3 on the GPU with each problem also solved on the CPU and compared.
  */
 export async function solveBundleInWorker(m: BundleHeap, descriptor: number, log: (line: string) => void, mode = 1): Promise<boolean> {
+  // A module that writes -2 in the termination slot takes a partial solution (termination 3): the
+  // state after the successful steps, for Ceres to finish from (GLOMAP's hook; COLMAP's declines).
+  const acceptsPartial = m.HEAPF64[descriptor / 8 + 32] === -2;
   const p = readBundleProblem(m, descriptor);
   const head = `external bundle adjustment: ${p.frameMode.length} frames, ${p.pointConstant.length} points, ${p.obsPoint.length} observations`;
   if (mode === 2) {
@@ -41,6 +44,11 @@ export async function solveBundleInWorker(m: BundleHeap, descriptor: number, log
       for (let i = 0; i < p.points.length; i++) dx = Math.max(dx, Math.abs(p.points[i] - q.points[i]));
       log(`  check on the CPU: ${describe(c)}; largest difference: frames ${dp.toExponential(2)}, points ${dx.toExponential(2)}, ` +
         `final cost ${(r.finalCost / c.finalCost - 1).toExponential(2)} relative`);
+    }
+    if (r.termination === 2 && acceptsPartial && r.successful > 1 && Number.isFinite(r.finalCost) && r.finalCost < r.initialCost) {
+      log(`  ${r.message} after ${r.successful - 1} successful steps: Ceres finishes from that state`);
+      writeBundleSolution(m, descriptor, p, { ...r, termination: 3 as never });
+      return true;
     }
     if (r.termination === 2 || !Number.isFinite(r.finalCost)) return false;
     writeBundleSolution(m, descriptor, p, r);

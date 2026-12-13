@@ -4,6 +4,7 @@
 #pragma once
 
 #include "glomap/controllers/global_mapper.h"
+#include "glomap/estimators/bundle_adjustment.h"
 #include "glomap/io/colmap_io.h"
 #include "glomap/types.h"
 

@@ -899,9 +899,9 @@ export function solvePointsCpu(p, log) {
             const s0 = scaleP[q], s1 = scaleP[q + 1], s2 = scaleP[q + 2];
             const J0 = JP[a], J1 = JP[a + 1], J2 = JP[a + 2], J3 = JP[a + 3], J4 = JP[a + 4], J5 = JP[a + 5];
             // colNorms: (J0^2 + J1^2) s^2, per column.
-            cN[q] += (J0 ** 2 + J3 ** 2) * s0 ** 2;
-            cN[q + 1] += (J1 ** 2 + J4 ** 2) * s1 ** 2;
-            cN[q + 2] += (J2 ** 2 + J5 ** 2) * s2 ** 2;
+            cN[q] += (J0 * J0 + J3 * J3) * (s0 * s0);
+            cN[q + 1] += (J1 * J1 + J4 * J4) * (s1 * s1);
+            cN[q + 2] += (J2 * J2 + J5 * J5) * (s2 * s2);
             // gradientNorm: -J^T r (unscaled).
             gP[q] -= J0 * R0 + J3 * R1;
             gP[q + 1] -= J1 * R0 + J4 * R1;

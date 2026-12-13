@@ -20,6 +20,7 @@ export async function solveBundleInWorker(m, descriptor, log, mode = 1) {
     // A module that writes -2 in the termination slot takes a partial solution (termination 3): the
     // state after the successful steps, for Ceres to finish from (GLOMAP's hook; COLMAP's declines).
     const acceptsPartial = m.HEAPF64[descriptor / 8 + 32] === -2;
+    const tIn = performance.now();
     const p = readBundleProblem(m, descriptor);
     bundleDump?.(readBundleProblem(m, descriptor));
     const head = `external bundle adjustment: ${p.frameMode.length} frames, ${p.pointConstant.length} points, ${p.obsPoint.length} observations`;
@@ -40,11 +41,12 @@ export async function solveBundleInWorker(m, descriptor, log, mode = 1) {
         if (dev) {
             try {
                 const r = await solveBundleGpu(p, dev);
-                log(`${head}, points only on WebGPU: ${describe(r)}`);
                 if (r.termination !== 2 && Number.isFinite(r.finalCost)) {
                     writeBundleSolution(m, descriptor, p, r);
+                    log(`${head}, points only on WebGPU: ${describe(r)}; ${((performance.now() - tIn) / 1000).toFixed(2)} s in the worker`);
                     return true;
                 }
+                log(`${head}, points only on WebGPU: ${describe(r)}`);
             }
             catch (e) {
                 log(`${head}: WebGPU solve failed (${e instanceof Error ? e.message : String(e)})`);
@@ -52,10 +54,12 @@ export async function solveBundleInWorker(m, descriptor, log, mode = 1) {
         }
         const q = readBundleProblem(m, descriptor);
         const r = solvePointsCpu(q);
-        log(`${head}, points only on the CPU: ${describe(r)}`);
-        if (r.termination === 2 || !Number.isFinite(r.finalCost))
+        if (r.termination === 2 || !Number.isFinite(r.finalCost)) {
+            log(`${head}, points only on the CPU: ${describe(r)}`);
             return false;
+        }
         writeBundleSolution(m, descriptor, q, r);
+        log(`${head}, points only on the CPU: ${describe(r)}; ${((performance.now() - tIn) / 1000).toFixed(2)} s in the worker`);
         return true;
     }
     const why = bundleGpuUnsupported(p);

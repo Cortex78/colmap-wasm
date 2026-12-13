@@ -178,17 +178,18 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   bundleAdjustment = 'auto', cameraModel = null, mapper = 'glomap', features: given = null, workers = null, seed = 0, signal = null,
   onProgress = null, onLog = null } = {}) {
   if (photos.length < 2) throw new Error(`Reconstruction needs at least two photos; this folder has ${photos.length}.`);
-  // mapper 'glomap': PERF-GS's front end (pipeline.py): every pair matched and verified as colmap exhaustive_matcher does,
-  // a SIMPLE_RADIAL camera per photo as colmap feature_extractor makes them, `glomap mapper` (GLOMAP 1.2.0) on the
-  // verified database, then colmap image_undistorter. It needs the JSPI builds (Chrome 137+); without them the
-  // demo maps with COLMAP's global mapper. 'colmap': COLMAP 4.2.1's global mapper, one SIMPLE_PINHOLE camera.
+  // mapper 'glomap': PERF-GS's front end (pipeline.py): a SIMPLE_RADIAL camera per photo as colmap feature_extractor
+  // makes them, `glomap mapper` (GLOMAP 1.2.0) on the verified database, then colmap image_undistorter. It needs the
+  // JSPI builds (Chrome 137+); without them the demo maps with COLMAP's global mapper. 'colmap': COLMAP 4.2.1's
+  // global mapper, one SIMPLE_PINHOLE camera. verify 'all' verifies every pair, as colmap exhaustive_matcher does;
+  // on Truck that set folds about 76 of 251 cameras over by 176 to 179 degrees, natively (four of five PERF-GS runs)
+  // as here, with either mapper, so 'auto' verifies best-matched partners above 300 pairs.
   if (mapper === 'glomap' && !supportsJSPI()) {
     onLog?.('GLOMAP needs JavaScript Promise Integration (Chrome 137+); mapping with COLMAP\'s global mapper instead');
     mapper = 'colmap';
   }
   const glomap = mapper === 'glomap';
   cameraModel ??= glomap ? 'simple_radial_per_image' : 'simple_pinhole';
-  if (glomap && verify === 'auto') verify = 'all';
   const images = photos.map(([name, data]) => ({ name, data })), names = photos.map(([name]) => name), n = photos.length;
   const t0 = performance.now();
   const featureOptions = { workers: workers ?? await workerCount(photos[0][1]), signal, onProgress: (done, total) => onProgress?.({ stage: 'features', done, total }) };

@@ -1,25 +1,22 @@
 // PERF-GS WebGPU port: photos to a COLMAP model inside the browser, the step trainer/frontend/reconstruction/pipeline.py
-// reconstruct() runs with the colmap and glomap binaries. COLMAP 4.2.1's own SIFT extraction, geometric verification,
-// view-graph calibration and global mapper run as WebAssembly in module workers and SIFT matching runs on WebGPU
-// (colmap-wasm 0.1.0, BSD-3-Clause, vendor/colmap-wasm). The result is a SceneFiles map that the trainer reads like any
-// COLMAP scene: the photos unchanged under images/, the model under sparse/0/.
+// reconstruct() runs with the colmap and glomap binaries. colmap-wasm (BSD-3-Clause, vendor/colmap-wasm, built from the
+// fork Cortex78/colmap-wasm) runs COLMAP 4.2.1's SIFT extraction in module workers, SIFT matching on WebGPU and COLMAP's
+// geometric verification in a pool of workers; then GLOMAP 1.2.0 (`glomap mapper`, on the COLMAP and PoseLib it pins)
+// maps the verified database in its own worker, with its relative poses in a worker pool and its global positioning and
+// bundle adjustment on WebGPU in double-float; COLMAP's image_undistorter follows (src/undistort.ts in colmap-wasm, in
+// workers here). The result is a SceneFiles map that the trainer reads like any COLMAP scene: the undistorted photos
+// under images/, the PINHOLE model under sparse/0/. mapper 'colmap' maps with COLMAP 4.2.1's global mapper instead.
 //
-// colmap-wasm shares one SIMPLE_PINHOLE camera across the photos, so they must all have the same size, and no
-// undistortion step follows (a pinhole model needs none).
-//
-// Matching is exhaustive on the GPU and costs seconds. Geometric verification is the long stage: it runs RANSAC on every
-// pair with at least 15 matches in one WebAssembly thread, and a pair whose matches are mostly chance runs it to its trial
-// limit (Truck, 251 photos: 18,623 of the 31,375 pairs have 15 to 49 matches, about an hour and a half of RANSAC).
-// verify 'neighbours' sends a pair to verification only when each of its photos ranks the other among its eight
-// best-matched partners (mutual nearest neighbours by match count), widening the rank until the pair graph is connected.
-// On 63 Truck photos spread around the vehicle it gives 205 pairs, and poses within 0.2 degrees and 0.24 % of the camera
-// spread of the published COLMAP model; keeping every pair with 50 or more matches instead (496 pairs) let views of
-// opposite sides of the truck pair up, and eleven cameras came out turned by 179 degrees. verify 'all' is COLMAP's
-// exhaustive run.
+// Geometric verification is the long stage of an exhaustive run: a pair whose matches are mostly chance runs RANSAC to
+// its trial limit (Truck, 251 photos: 31,375 pairs take 417 s in twelve workers). verify 'neighbours' sends a pair to
+// verification only when each of its photos ranks the other among its eight best-matched partners (mutual nearest
+// neighbours by match count), widening the rank until the pair graph is connected. verify 'all' is COLMAP's exhaustive
+// run; on Truck its pairs between opposite sides of the vehicle fold about 76 of the 251 cameras over by 176 to 179
+// degrees, with either mapper, as in four of five native PERF-GS runs, where the partner pairs give every camera within
+// 0.2 degrees of the published model.
 
 import { extractFeatures, reconstruct, SiftMatcher, toColmapBinary, exhaustivePairs, sequentialPairs, supportsMemory64, supportsThreads, supportsJSPI,
-  undistortCamera, undistortImage, undistortPoint } from '../../vendor/colmap-wasm/dist/index.js';
-import { decodeImage } from '../data/decode.js';
+  undistortCamera, undistortPoint } from '../../vendor/colmap-wasm/dist/index.js';
 
 export { supportsMemory64, supportsThreads };
 
@@ -233,11 +230,11 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   // and WebGPU; 'wasm' keeps it in COLMAP's Ceres. The GPU solver takes Ceres' steps (docs/gpu-positioning.md).
   const gpu = glomap || positioning === 'gpu' || (positioning === 'auto' && supportsJSPI() && !!navigator.gpu);
   const build = variant === 'auto' ? (gpu ? (wide ? '64-jspi' : '-jspi') : (wide ? '64' : '')) : variant;
-  const external = !glomap && build.endsWith('-jspi') && positioning !== 'wasm';
+  const external = build.endsWith('-jspi') && positioning !== 'wasm';
   // On the JSPI builds, geometric verification and view-graph calibration's relative poses run in a pool of workers
   // (pairWorkers 'auto': the cores less two, at most 12), and bundle adjustment on WebGPU in double-float
   // (bundleAdjustment 'auto' = 'gpu' there; 'wasm' keeps it in Ceres). Both give COLMAP's results (docs/gpu-bundle-adjustment.md).
-  const ba = !glomap && build.endsWith('-jspi') && bundleAdjustment !== 'wasm' ? (bundleAdjustment === 'auto' ? 'gpu' : bundleAdjustment) : undefined;
+  const ba = build.endsWith('-jspi') && bundleAdjustment !== 'wasm' ? (bundleAdjustment === 'auto' ? 'gpu' : bundleAdjustment) : undefined;
   if (variant === 'auto' && build.endsWith('-mt')) onLog?.(`mapping on ${threads ?? navigator.hardwareConcurrency} threads`);
   let rec;
   try {
@@ -265,7 +262,7 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   }
   for (const [name, bytes] of Object.entries(model)) files.set('sparse/0/' + name, bytes);
   return { files, model, reconstruction: rec, features: found, summary: { photos: n, registered, points: rec.points.length, keypoints,
-    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: glomap ? 'glomap' : external ? 'gpu' : 'wasm', bundleAdjustment: glomap ? 'glomap' : ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, mapper, cameraModel, camera: rec.camera,
+    matches: matches.reduce((s, m) => s + m.ia.length, 0), pairs: pairs.length, matched: matched.length, verified: verified.length, verify: mode, retrieval: retrieve, siftSize, maxFeatures, memory64: wide, maxTracks, variant: build, threads, positioningSolver, positioning: external ? 'gpu' : 'wasm', bundleAdjustment: ba ?? 'wasm', pairWorkers: build.endsWith('-jspi') ? pairWorkers : 0, mapper, cameraModel, camera: rec.camera,
     undistortedCamera: undistorted?.first ?? null,
     seconds: { features: (t1 - t0) / 1000, matching: (t2 - t1) / 1000, mapping: (t3 - t2) / 1000 } } };
 }
@@ -275,21 +272,35 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
  * COLMAP writes it, PNG kept PNG): the undistorted photos and the model with PINHOLE cameras and keypoints moved into them.
  */
 async function undistortScene(photos, rec, features, signal) {
-  const images = new Map(), und = new Map();
+  const images = new Map(), und = new Map(), jobs = [];
   for (let i = 0; i < rec.images.length; i++) {
     const im = rec.images[i];
     if (!im.registered) continue;
-    if (signal?.aborted) throw new DOMException('cancelled', 'AbortError');
-    const cam = im.camera ?? rec.camera, pin = undistortCamera(cam), [name, blob] = photos[i];
-    const img = await decodeImage(new Uint8Array(await blob.arrayBuffer()));
-    const rgba = undistortImage({ data: img.data, width: img.width, height: img.height, channels: img.channels }, cam, pin);
-    const canvas = new OffscreenCanvas(pin.width, pin.height);
-    canvas.getContext('2d').putImageData(new ImageData(rgba, pin.width, pin.height), 0, 0);
-    images.set(name, await canvas.convertToBlob(/\.png$/i.test(name) ? { type: 'image/png' } : { type: 'image/jpeg', quality: 1 }));
+    const cam = im.camera ?? rec.camera, pin = undistortCamera(cam);
     und.set(i, { cam, pin });
+    jobs.push(i);
   }
+  // One photo per message in a pool of workers (decoding, the warp and JPEG encoding are per photo).
+  const size = Math.max(1, Math.min(jobs.length, (navigator.hardwareConcurrency || 4) - 1, 12));
+  const pool = Array.from({ length: size }, () => new Worker(new URL('./undistort-worker.js', import.meta.url), { type: 'module' }));
+  const out = new Array(jobs.length);
+  let next = 0;
+  try {
+    await Promise.all(pool.map(w => (async () => {
+      while (next < jobs.length) {
+        if (signal?.aborted) throw new DOMException('cancelled', 'AbortError');
+        const k = next++, i = jobs[k], [name, blob] = photos[i], { cam, pin } = und.get(i);
+        out[k] = await new Promise((resolve, reject) => {
+          w.onmessage = ({ data }) => (data.error ? reject(new Error(`undistorting ${name}: ${data.error}`)) : resolve(data.out));
+          w.onerror = e => reject(new Error(`undistorting ${name}: ${e.message || 'the worker stopped'}`));
+          w.postMessage({ id: k, name, blob, cam, pin });
+        });
+      }
+    })()));
+  } finally { pool.forEach(w => w.terminate()); }
+  jobs.forEach((i, k) => images.set(photos[i][0], out[k]));
   const first = und.values().next().value?.pin ?? null;
-  const out = { ...rec, camera: first ?? rec.camera, images: rec.images.map((im, i) => (und.has(i) ? { ...im, camera: und.get(i).pin } : im)) };
-  const model = toColmapBinary(out, features, (i, x, y) => { const u = und.get(i); return u ? undistortPoint(u.cam, u.pin, x, y) : [x, y]; });
-  return { images, model, first };
+  const model = { ...rec, camera: first ?? rec.camera, images: rec.images.map((im, i) => (und.has(i) ? { ...im, camera: und.get(i).pin } : im)) };
+  const files = toColmapBinary(model, features, (i, x, y) => { const u = und.get(i); return u ? undistortPoint(u.cam, u.pin, x, y) : [x, y]; });
+  return { images, model: files, first };
 }

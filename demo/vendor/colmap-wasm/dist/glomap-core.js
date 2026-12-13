@@ -2,6 +2,9 @@
 // that COLMAP's verification left (map option 12), as PERF-GS runs it. glomap-worker.ts serves
 // the wasm32 build and glomap64-worker.ts the wasm64 (Memory64) build; both are JSPI builds
 // (wasm exceptions), where gl_run returns a Promise.
+import { solveRelposeInWorkers, warmRelposePool } from "./glomap-relpose-pool.js";
+import { solveInWorker, warmPositioningGpu } from "./positioning-worker.js";
+import { solveBundleInWorker, warmBundleGpu } from "./bundle-worker.js";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const describe = (e) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
 self.addEventListener("error", (e) => {
@@ -15,6 +18,17 @@ self.addEventListener("unhandledrejection", (e) => {
 const at = (p) => Number(p);
 async function run(m, req) {
     m._gl_option(0, req.verbose ? 1 : 0);
+    m._gl_option(1, req.relposeWorkers ?? 0);
+    m._gl_option(2, req.positioning ?? 0);
+    m._gl_option(3, req.bundleAdjustment ?? 0);
+    positioningMode = req.positioning ?? 0;
+    bundleMode = req.bundleAdjustment ?? 0;
+    if ((req.relposeWorkers ?? 0) > 0)
+        warmRelposePool(req.relposeWorkers);
+    if (positioningMode > 0)
+        warmPositioningGpu();
+    if (bundleMode > 0)
+        warmBundleGpu();
     const p = at(m._malloc(Math.max(4, req.database.byteLength)));
     if (!p)
         throw new Error("out of memory");
@@ -34,13 +48,20 @@ async function run(m, req) {
     m._gl_end();
     return r;
 }
+let positioningMode = 0, bundleMode = 0;
 export function serveGlomap(createModule) {
+    let instance = null;
+    const log = (text) => post({ kind: "log", text });
     const module = createModule({
+        relposeSolver: async (descriptor) => (instance ? solveRelposeInWorkers(instance, descriptor, log) : false),
+        positioningSolver: async (descriptor) => (instance ? solveInWorker(instance, descriptor, log, positioningMode) : false),
+        baSolver: async (descriptor) => (instance ? solveBundleInWorker(instance, descriptor, log, bundleMode) : false),
         print: (s) => post({ kind: "log", text: s }),
         // glog lines: "I20261019 07:45:00.123 1 file.cc:123] text"
         printErr: (s) => post({ kind: "log", text: s.replace(/^[IWEF]\d{8} [\d:.]+\s+\d+ [^\]]+\] /, "") }),
         onAbort: (what) => post({ kind: "log", text: `GLOMAP aborted: ${what}` }),
     });
+    module.then((m) => (instance = m));
     self.onmessage = async (ev) => {
         try {
             const r = await run(await module, ev.data);

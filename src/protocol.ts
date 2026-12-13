@@ -45,6 +45,10 @@ export interface GlomapRequest {
   verbose?: boolean;
   /** Workers for the relative poses (src/glomap-relpose-pool.ts); 0 keeps them in GLOMAP's worker. */
   relposeWorkers?: number;
+  /** Global positioning outside Ceres (src/positioning-worker.ts): 1 WebGPU, 2 CPU, 3 WebGPU checked on the CPU; 0 Ceres. */
+  positioning?: number;
+  /** Bundle adjustment outside Ceres (src/bundle-worker.ts), the same modes; 0 Ceres. */
+  bundleAdjustment?: number;
 }
 
 /** From the GLOMAP worker: the number of registered images and the model as COLMAP's binary files. */

@@ -3,6 +3,8 @@
 // binary files. A C API; results stay valid until the next gl_run or gl_end.
 #include "mapper.h"
 
+#include "glomap/estimators/bundle_adjustment.h"
+#include "glomap/estimators/global_positioning.h"
 #include "glomap/estimators/relpose_estimation.h"
 
 #include <colmap/util/file.h>
@@ -22,6 +24,8 @@ namespace {
 enum GlOption {
   kVerbose = 0,       // glog level 2
   kRelposeWorkers = 1,  // > 0: relative poses in this many workers (JSPI builds, Module.relposeSolver)
+  kPositioningExternal = 2,  // > 0: global positioning offered to Module.positioningSolver (JSPI builds)
+  kBundleAdjustmentExternal = 3,  // > 0: bundle adjustment offered to Module.baSolver (JSPI builds)
   kNumGlOptions = 4,
 };
 
@@ -95,6 +99,57 @@ glomap::Camera UnpackCamera(const double* in) {
 }
 
 #ifdef COLMAP_WASM_JSPI
+// Global positioning and bundle adjustment outside Ceres, through the descriptors of colmap.mjs
+// (native/entry/web.cc: PositionExternally, AdjustExternally), so that the same solvers
+// (src/positioning-worker.ts, src/bundle-worker.ts) take them.
+EM_ASYNC_JS(int, gl_positioning_js, (const double* desc), {
+  const solver = Module["positioningSolver"];
+  if (!solver) return 0;
+  return (await solver(Number(desc))) ? 1 : 0;
+});
+
+bool PositionExternally(glomap::GlobalPositioningProblem& p) {
+  const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
+  const double desc[15] = {
+      static_cast<double>(p.centers.size() / 3), static_cast<double>(p.points.size() / 3),
+      static_cast<double>(p.scales.size()), static_cast<double>(p.fixed_scale), p.loss_scale,
+      p.scale_lower_bound, static_cast<double>(p.max_num_iterations), p.function_tolerance,
+      addr(p.centers.data()), addr(p.points.data()), addr(p.scales.data()), addr(p.obs_center.data()),
+      addr(p.obs_point.data()), addr(p.obs_dir.data()), addr(p.obs_weight.data())};
+  return gl_positioning_js(desc) == 1;
+}
+
+constexpr int kBundleAdjustmentDescriptor = 36;
+
+EM_ASYNC_JS(int, gl_ba_js, (double* desc), {
+  const solver = Module["baSolver"];
+  if (!solver) return 0;
+  return (await solver(Number(desc))) ? 1 : 0;
+});
+
+bool AdjustExternally(glomap::BundleAdjustmentProblem& p) {
+  const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
+  const auto num = [](size_t n) { return static_cast<double>(n); };
+  double desc[kBundleAdjustmentDescriptor] = {
+      num(p.frame_mode.size()), num(p.camera_model.size()), num(p.point_constant.size()), num(p.obs_point.size()),
+      num(p.camera_params.size()), static_cast<double>(p.loss_type), p.loss_scale,
+      static_cast<double>(p.max_num_iterations), p.function_tolerance, p.gradient_tolerance, p.parameter_tolerance,
+      static_cast<double>(p.max_num_consecutive_invalid_steps), p.initial_trust_region_radius,
+      p.max_trust_region_radius, p.min_trust_region_radius, p.min_relative_decrease, p.min_lm_diagonal,
+      p.max_lm_diagonal, p.jacobi_scaling ? 1.0 : 0.0,
+      addr(p.frames.data()), addr(p.frame_mode.data()), addr(p.frame_fixed_translation.data()),
+      addr(p.camera_model.data()), addr(p.camera_offset.data()), addr(p.camera_params.data()),
+      addr(p.camera_variable.data()), addr(p.points.data()), addr(p.point_constant.data()),
+      addr(p.obs_frame.data()), addr(p.obs_camera.data()), addr(p.obs_point.data()), addr(p.obs_xy.data()),
+      -1, 0, 0, 0};
+  if (gl_ba_js(desc) != 1) return false;
+  p.termination = static_cast<int>(desc[32]);
+  p.initial_cost = desc[33];
+  p.final_cost = desc[34];
+  p.iterations = static_cast<int>(desc[35]);
+  return true;
+}
+
 EM_ASYNC_JS(int, gl_relpose_js, (const double* desc), {
   const solver = Module["relposeSolver"];
   if (!solver) return 0;
@@ -154,7 +209,10 @@ extern "C" {
 
 EMSCRIPTEN_KEEPALIVE const char* gl_error() { return g_error.c_str(); }
 
-/** Option for the next gl_run (GlOption): 0 verbose (glog level 2), 1 relative-pose workers. */
+/**
+ * Option for the next gl_run (GlOption): 0 verbose (glog level 2), 1 relative-pose workers,
+ * 2 external global positioning, 3 external bundle adjustment.
+ */
 EMSCRIPTEN_KEEPALIVE int gl_option(int key, double value) {
   if (key < 0 || key >= kNumGlOptions) return -1;
   g_options[key] = value;
@@ -175,6 +233,8 @@ EMSCRIPTEN_KEEPALIVE int gl_run(const uint8_t* db, int size) {
     glomap::GlobalMapperOptions options;
 #ifdef COLMAP_WASM_JSPI
     if (g_options[kRelposeWorkers] > 0) options.opt_relpose.external_estimator = EstimateRelativePosesExternally;
+    if (g_options[kPositioningExternal] > 0) options.opt_gp.external_solver = PositionExternally;
+    if (g_options[kBundleAdjustmentExternal] > 0) options.opt_ba.external_solver = AdjustExternally;
 #endif
     const int registered = glomap_web::RunGlomapMapper("/database.db", "/sparse", options);
     if (registered < 0) throw std::runtime_error("the database has no image pairs");

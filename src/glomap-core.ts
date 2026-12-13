@@ -6,6 +6,8 @@
 import type { GlomapModule } from "../wasm/glomap-jspi.mjs";
 import type { GlomapMessage, GlomapRequest, WorkerMessage } from "./protocol.ts";
 import { solveRelposeInWorkers, warmRelposePool } from "./glomap-relpose-pool.ts";
+import { solveInWorker, warmPositioningGpu } from "./positioning-worker.ts";
+import { solveBundleInWorker, warmBundleGpu } from "./bundle-worker.ts";
 
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 const describe = (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
@@ -24,7 +26,13 @@ type CreateModule = typeof import("../wasm/glomap-jspi.mjs").default;
 async function run(m: GlomapModule, req: GlomapRequest): Promise<GlomapMessage> {
   m._gl_option(0, req.verbose ? 1 : 0);
   m._gl_option(1, req.relposeWorkers ?? 0);
+  m._gl_option(2, req.positioning ?? 0);
+  m._gl_option(3, req.bundleAdjustment ?? 0);
+  positioningMode = req.positioning ?? 0;
+  bundleMode = req.bundleAdjustment ?? 0;
   if ((req.relposeWorkers ?? 0) > 0) warmRelposePool(req.relposeWorkers!);
+  if (positioningMode > 0) warmPositioningGpu();
+  if (bundleMode > 0) warmBundleGpu();
   const p = at(m._malloc(Math.max(4, req.database.byteLength)));
   if (!p) throw new Error("out of memory");
   m.HEAPU8.set(req.database, p);
@@ -42,11 +50,15 @@ async function run(m: GlomapModule, req: GlomapRequest): Promise<GlomapMessage> 
   return r;
 }
 
+let positioningMode = 0, bundleMode = 0;
+
 export function serveGlomap(createModule: CreateModule) {
   let instance: GlomapModule | null = null;
+  const log = (text: string) => post({ kind: "log", text });
   const module = createModule({
-    relposeSolver: async (descriptor: number) =>
-      instance ? solveRelposeInWorkers(instance, descriptor, (text) => post({ kind: "log", text })) : false,
+    relposeSolver: async (descriptor: number) => (instance ? solveRelposeInWorkers(instance, descriptor, log) : false),
+    positioningSolver: async (descriptor: number) => (instance ? solveInWorker(instance, descriptor, log, positioningMode) : false),
+    baSolver: async (descriptor: number) => (instance ? solveBundleInWorker(instance, descriptor, log, bundleMode) : false),
     print: (s) => post({ kind: "log", text: s }),
     // glog lines: "I20261019 07:45:00.123 1 file.cc:123] text"
     printErr: (s) => post({ kind: "log", text: s.replace(/^[IWEF]\d{8} [\d:.]+\s+\d+ [^\]]+\] /, "") }),

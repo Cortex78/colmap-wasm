@@ -88,10 +88,11 @@ if (flag("GLOMAP")) {
   HEAPU8: Uint8Array;
   HEAPF64: Float64Array;
   HEAP32: Int32Array;
+  HEAPU32: Uint32Array;
   _malloc(size: number): number;
   _free(ptr: number): void;
   _gl_error(): number;
-  /** Option for the next run: 0 verbose, 1 relative-pose workers (relposeSolver). */
+  /** Option for the next run: 0 verbose, 1 relative-pose workers (relposeSolver), 2 positioningSolver, 3 baSolver. */
   _gl_option(key: number, value: number): number;
   /** \`glomap mapper\` on an SQLite database's bytes; the number of registered images, -1 on error (a Promise in JSPI builds). */
   _gl_run(db: number, size: number): number | Promise<number>;
@@ -112,6 +113,10 @@ export default function createModule(options?: {
   locateFile?: (path: string, prefix: string) => string;
   /** Estimates the relative poses at a descriptor address elsewhere (JSPI builds, option 1); false declines. */
   relposeSolver?: (descriptor: number) => Promise<boolean>;
+  /** Global positioning at a descriptor address outside Ceres (JSPI builds, option 2); false declines. */
+  positioningSolver?: (descriptor: number) => Promise<boolean>;
+  /** Bundle adjustment at a descriptor address outside Ceres (JSPI builds, option 3); false declines. */
+  baSolver?: (descriptor: number) => Promise<boolean>;
 }): Promise<GlomapModule>;
 `);
   console.log(`GLOMAP ${gname} → ${out}`);

@@ -134,7 +134,8 @@ export interface MapOptions {
    * verification in COLMAP's worker, then GLOMAP in its own; `cameraModel` defaults to
    * "simple_radial_per_image" there, as `colmap feature_extractor` makes the cameras. Of the other
    * options it takes `seed` (verification only: GLOMAP seeds itself as natively), `memory64`,
-   * `variant`, `pairWorkers` (verification and GLOMAP's relative poses) and `verbose`.
+   * `variant`, `pairWorkers` (verification and GLOMAP's relative poses), `externalPositioning` and
+   * `centreSolve` (GLOMAP's global positioning), `bundleAdjustment` (GLOMAP's) and `verbose`.
    */
   mapper?: "colmap" | "glomap";
   /** Seed for every RANSAC and the mapper (default 0): the same input gives the same cameras. */
@@ -236,9 +237,10 @@ export async function reconstruct(
   const mapOptions = [
     options.maxTracks, options.tracksPerView, options.positioningIterations, options.bundleIterations,
     options.positioningOrdering ? 1 : 0, options.verbose ? 1 : 0, options.threads, solver,
-    options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
+    // With GLOMAP, COLMAP only verifies: positioning and bundle adjustment go to GLOMAP's worker.
+    !glomap && options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
     variant.endsWith("-jspi") ? pairWorkerCount(options.pairWorkers) : 0,
-    variant.endsWith("-jspi") && options.bundleAdjustment ? 1 + ["gpu", "cpu", "check"].indexOf(options.bundleAdjustment) : 0,
+    !glomap && variant.endsWith("-jspi") && options.bundleAdjustment ? 1 + ["gpu", "cpu", "check"].indexOf(options.bundleAdjustment) : 0,
     ["simple_pinhole", "simple_radial_per_image", "simple_radial", "simple_pinhole_per_image"].indexOf(cameraModel),
     glomap ? 1 : 0,
   ].map((v) => v ?? 0);
@@ -264,7 +266,11 @@ export async function reconstruct(
     try {
       files = await request<GlomapMessage>(
         g,
-        { kind: "glomap", database: r.database, verbose: options.verbose, relposeWorkers: pairWorkerCount(options.pairWorkers) },
+        {
+          kind: "glomap", database: r.database, verbose: options.verbose, relposeWorkers: pairWorkerCount(options.pairWorkers),
+          positioning: options.externalPositioning ? 1 + ["gpu", "cpu", "check"].indexOf(options.centreSolve ?? "gpu") : 0,
+          bundleAdjustment: options.bundleAdjustment ? 1 + ["gpu", "cpu", "check"].indexOf(options.bundleAdjustment) : 0,
+        },
         options.onLog,
         options.signal,
       );

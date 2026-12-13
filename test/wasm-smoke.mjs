@@ -425,16 +425,20 @@ for (const [label, gfile, cfile] of glomaps) {
   const file = (i) => g.HEAPU8.slice(at(g._gl_res_file(i)), at(g._gl_res_file(i)) + g._gl_res_file_size(i));
   const [cams, imgs, pts] = [0, 1, 2].map(file);
   // images.bin: id, qvec (w, x, y, z), tvec, camera id, name, points2D.
-  const dv = new DataView(imgs.buffer), n = Number(dv.getBigUint64(0, true)), est = new Map();
-  for (let k = 0, o = 8; k < n; k++) {
-    const q = [0, 1, 2, 3].map((i) => dv.getFloat64(o + 4 + 8 * i, true)), tv = [0, 1, 2].map((i) => dv.getFloat64(o + 36 + 8 * i, true));
-    o += 64; let e = o; while (imgs[e] !== 0) e++;
-    const name = new TextDecoder().decode(imgs.subarray(o, e)); o = e + 1;
-    o += 8 + 24 * Number(dv.getBigUint64(o, true));
-    const [w, x, y, z] = q;
-    const R = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]];
-    est.set(Number(name.split(".")[0]), { R, C: mv([0, 1, 2].map((c) => R.map((r) => r[c])), tv).map((v) => -v) });
-  }
+  const posesOf = (bin) => {
+    const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength), n = Number(dv.getBigUint64(0, true)), out = new Map();
+    for (let k = 0, o = 8; k < n; k++) {
+      const q = [0, 1, 2, 3].map((i) => dv.getFloat64(o + 4 + 8 * i, true)), tv = [0, 1, 2].map((i) => dv.getFloat64(o + 36 + 8 * i, true));
+      o += 64; let e = o; while (bin[e] !== 0) e++;
+      const name = new TextDecoder().decode(bin.subarray(o, e)); o = e + 1;
+      o += 8 + 24 * Number(dv.getBigUint64(o, true));
+      const [w, x, y, z] = q;
+      const R = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]];
+      out.set(Number(name.split(".")[0]), { R, C: mv([0, 1, 2].map((c) => R.map((r) => r[c])), tv).map((v) => -v) });
+    }
+    return out;
+  };
+  const est = posesOf(imgs);
   const rot = [], ratio = [];
   for (let i = 0; i < s.cams.length; i++) for (let j = i + 1; j < s.cams.length; j++) {
     const a = est.get(i), b = est.get(j);
@@ -491,6 +495,48 @@ for (const [label, gfile, cfile] of glomaps) {
   });
   ok(registered2 === registered && handed > 0 && same, `relative poses through gl_relpose (${handed} pairs): the same model files`);
   g2._gl_end();
+
+  // Global positioning and bundle adjustment outside Ceres (options 2 and 3), through the
+  // descriptors the browser's solvers read, solved by the double-precision references here.
+  let main3 = null;
+  const solved = { gp: [], ba: [] };
+  const g3 = await createGlomap({
+    print: () => {}, printErr: () => {},
+    positioningSolver: async (desc) => {
+      const p = readProblem(main3, desc), r = await solvePositioningCpu(p);
+      writeSolution(main3, desc, p);
+      solved.gp.push(`${r.iterations} it ${r.termination}`);
+      return true;
+    },
+    baSolver: async (desc) => {
+      const p = readBundleProblem(main3, desc), r = solveBundleCpu(p);
+      if (r.termination === 2 || !Number.isFinite(r.finalCost)) return false;
+      writeBundleSolution(main3, desc, p, r);
+      solved.ba.push(r.iterations);
+      return true;
+    },
+  });
+  main3 = g3;
+  const dp3 = at(g3._malloc(db.length));
+  g3.HEAPU8.set(db, dp3);
+  g3._gl_option(2, 2);
+  g3._gl_option(3, 2);
+  const registered3 = await g3._gl_run(dp3, db.length);
+  g3._free(dp3);
+  const imgs3 = g3.HEAPU8.slice(at(g3._gl_res_file(1)), at(g3._gl_res_file(1)) + g3._gl_res_file_size(1));
+  const est3 = posesOf(imgs3);
+  let dRot = 0, dPos = 0;
+  for (const [i, a] of est) {
+    const b = est3.get(i);
+    if (!b) { dRot = Infinity; continue; }
+    let tr = 0;
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) tr += a.R[r][c] * b.R[r][c];
+    dRot = Math.max(dRot, (Math.acos(Math.min(1, Math.max(-1, (tr - 1) / 2))) * 180) / Math.PI);
+    dPos = Math.max(dPos, Math.hypot(...sub(a.C, b.C)));
+  }
+  ok(registered3 === registered && solved.gp.length === 1 && solved.ba.length > 0 && dRot < 1e-4 && dPos < 1e-4,
+    `positioning (${solved.gp.join(", ")}) and ${solved.ba.length} bundle adjustments outside Ceres: largest difference ${dRot.toExponential(2)} deg, centre ${dPos.toExponential(2)}`);
+  g3._gl_end();
 }
 
 if (failures) {

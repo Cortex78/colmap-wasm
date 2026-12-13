@@ -1,0 +1,243 @@
+diff --git a/glomap/estimators/bundle_adjustment.cc b/glomap/estimators/bundle_adjustment.cc
+index 8edffb0..9c2033c 100644
+--- a/glomap/estimators/bundle_adjustment.cc
++++ b/glomap/estimators/bundle_adjustment.cc
+@@ -23,6 +23,12 @@ bool BundleAdjuster::Solve(std::unordered_map<rig_t, Rig>& rigs,
+     return false;
+   }
+ 
++  bool usable = false;
++  if (options_.external_solver &&
++      SolveExternally(cameras, frames, images, tracks, &usable)) {
++    return usable;
++  }
++
+   // Reset the problem
+   Reset();
+ 
+@@ -316,4 +322,146 @@ void BundleAdjuster::ParameterizeVariables(
+   }
+ }
+ 
++bool BundleAdjuster::SolveExternally(
++    std::unordered_map<camera_t, Camera>& cameras,
++    std::unordered_map<frame_t, Frame>& frames,
++    std::unordered_map<image_t, Image>& images,
++    std::unordered_map<track_t, Track>& tracks,
++    bool* usable) {
++  // Frames whose rotation is refined while the translation is held have no
++  // external form.
++  if (options_.optimize_rotations && !options_.optimize_translation) {
++    return false;
++  }
++  BundleAdjustmentProblem p;
++  std::unordered_map<const Frame*, uint32_t> frame_index;
++  std::vector<Frame*> frame_list;
++  std::unordered_map<camera_t, uint32_t> camera_index;
++  std::vector<camera_t> camera_list;
++  std::unordered_map<track_t, uint32_t> point_index;
++  std::vector<track_t> point_list;
++  p.camera_offset.push_back(0);
++  // The observations AddPointToCameraConstraints adds, in its order.
++  for (auto& [track_id, track] : tracks) {
++    if (track.observations.size() < options_.min_num_view_per_track) continue;
++    for (const auto& observation : track.observations) {
++      const auto image_it = images.find(observation.first);
++      if (image_it == images.end()) continue;
++      Image& image = image_it->second;
++      if (!image.HasTrivialFrame()) return false;
++      Frame* frame = image.frame_ptr;
++      auto [fit, new_frame] = frame_index.emplace(
++          frame, static_cast<uint32_t>(frame_list.size()));
++      if (new_frame) {
++        frame_list.push_back(frame);
++        const Rigid3d& pose = frame->RigFromWorld();
++        p.frames.insert(p.frames.end(),
++                        pose.rotation.coeffs().data(),
++                        pose.rotation.coeffs().data() + 4);
++        p.frames.insert(p.frames.end(),
++                        pose.translation.data(),
++                        pose.translation.data() + 3);
++      }
++      auto [cit, new_camera] = camera_index.emplace(
++          image.camera_id, static_cast<uint32_t>(camera_list.size()));
++      if (new_camera) {
++        camera_list.push_back(image.camera_id);
++        const Camera& camera = cameras.at(image.camera_id);
++        p.camera_model.push_back(static_cast<int>(camera.model_id));
++        std::vector<uint8_t> variable(camera.params.size(), 0);
++        if (options_.optimize_principal_point) {
++          std::fill(variable.begin(), variable.end(), 1);
++        } else if (options_.optimize_intrinsics) {
++          std::fill(variable.begin(), variable.end(), 1);
++          for (const auto idx : camera.PrincipalPointIdxs()) variable[idx] = 0;
++        }
++        p.camera_params.insert(
++            p.camera_params.end(), camera.params.begin(), camera.params.end());
++        p.camera_variable.insert(
++            p.camera_variable.end(), variable.begin(), variable.end());
++        p.camera_offset.push_back(static_cast<int>(p.camera_params.size()));
++      }
++      auto [pit, new_point] = point_index.emplace(
++          track_id, static_cast<uint32_t>(point_list.size()));
++      if (new_point) {
++        point_list.push_back(track_id);
++        p.points.insert(
++            p.points.end(), track.xyz.data(), track.xyz.data() + 3);
++        p.point_constant.push_back(options_.optimize_points ? 0 : 1);
++      }
++      p.obs_frame.push_back(fit->second);
++      p.obs_camera.push_back(cit->second);
++      p.obs_point.push_back(pit->second);
++      const Eigen::Vector2d& xy = image.features[observation.second];
++      p.obs_xy.push_back(xy(0));
++      p.obs_xy.push_back(xy(1));
++    }
++  }
++  if (p.obs_point.empty()) return false;
++
++  // ParameterizeVariables: the first frame (in the frames' order) of the
++  // problem is held, rotations are held when not optimised.
++  const int free_mode = options_.optimize_rotations
++                            ? 0
++                            : (options_.optimize_translation ? 2 : 1);
++  p.frame_mode.assign(frame_list.size(), free_mode);
++  p.frame_fixed_translation.assign(frame_list.size(), -1);
++  for (auto& [frame_id, frame] : frames) {
++    if (!frame.HasPose()) continue;
++    const auto it = frame_index.find(&frame);
++    if (it == frame_index.end()) continue;
++    p.frame_mode[it->second] = 1;
++    break;
++  }
++
++  const ceres::Solver::Options& so = options_.solver_options;
++  p.loss_type = 3;
++  p.loss_scale = options_.thres_loss_function;
++  p.max_num_iterations = so.max_num_iterations;
++  p.function_tolerance = so.function_tolerance;
++  p.gradient_tolerance = so.gradient_tolerance;
++  p.parameter_tolerance = so.parameter_tolerance;
++  p.max_num_consecutive_invalid_steps = so.max_num_consecutive_invalid_steps;
++  p.initial_trust_region_radius = so.initial_trust_region_radius;
++  p.max_trust_region_radius = so.max_trust_region_radius;
++  p.min_trust_region_radius = so.min_trust_region_radius;
++  p.min_relative_decrease = so.min_relative_decrease;
++  p.min_lm_diagonal = so.min_lm_diagonal;
++  p.max_lm_diagonal = so.max_lm_diagonal;
++  p.jacobi_scaling = so.jacobi_scaling;
++  if (so.minimizer_type != ceres::TRUST_REGION ||
++      so.trust_region_strategy_type != ceres::LEVENBERG_MARQUARDT ||
++      so.use_nonmonotonic_steps || so.use_inner_iterations) {
++    return false;
++  }
++
++  if (!options_.external_solver(p)) {
++    LOG(INFO) << "The external bundle adjuster declined; solving with Ceres";
++    return false;
++  }
++  for (size_t f = 0; f < frame_list.size(); ++f) {
++    Rigid3d& pose = frame_list[f]->RigFromWorld();
++    std::copy_n(p.frames.data() + 7 * f, 4, pose.rotation.coeffs().data());
++    std::copy_n(p.frames.data() + 7 * f + 4, 3, pose.translation.data());
++  }
++  for (size_t c = 0; c < camera_list.size(); ++c) {
++    Camera& camera = cameras.at(camera_list[c]);
++    std::copy(p.camera_params.begin() + p.camera_offset[c],
++              p.camera_params.begin() + p.camera_offset[c + 1],
++              camera.params.begin());
++  }
++  for (size_t k = 0; k < point_list.size(); ++k) {
++    Eigen::Vector3d& xyz = tracks.at(point_list[k]).xyz;
++    std::copy_n(p.points.data() + 3 * k, 3, xyz.data());
++  }
++  static const char* const kTermination[3] = {
++      "CONVERGENCE", "NO_CONVERGENCE", "FAILURE"};
++  LOG(INFO) << "External bundle adjustment report: Iterations: "
++            << p.iterations << ", Initial cost: " << p.initial_cost
++            << ", Final cost: " << p.final_cost << ", Termination: "
++            << kTermination[std::min(std::max(p.termination, 0), 2)];
++  *usable = p.termination == 0 || p.termination == 1;
++  return true;
++}
++
+ }  // namespace glomap
+diff --git a/glomap/estimators/bundle_adjustment.h b/glomap/estimators/bundle_adjustment.h
+index 5fdd92f..cb7f1e3 100644
+--- a/glomap/estimators/bundle_adjustment.h
++++ b/glomap/estimators/bundle_adjustment.h
+@@ -7,8 +7,48 @@
+ 
+ #include <ceres/ceres.h>
+ 
++#include <cstdint>
++#include <functional>
++#include <vector>
++
+ namespace glomap {
+ 
++// The bundle adjustment problem as flat arrays, for a solver outside Ceres (the
++// same form as COLMAP 4.2.1's in colmap-wasm). The solver reads the start in
++// frames, camera_params and points and writes its solution there.
++struct BundleAdjustmentProblem {
++  std::vector<double> frames;                // 7 per frame: qx, qy, qz, qw, tx, ty, tz
++  std::vector<int> frame_mode;               // 0 variable, 1 constant, 2 constant rotation
++  std::vector<int> frame_fixed_translation;  // translation coordinate held (gauge), or -1
++  std::vector<int> camera_model;             // CameraModelId per camera
++  std::vector<int> camera_offset;            // into camera_params, one more than cameras
++  std::vector<double> camera_params;
++  std::vector<uint8_t> camera_variable;      // per parameter: 1 if refined
++  std::vector<double> points;                // 3 per point
++  std::vector<uint8_t> point_constant;
++  std::vector<uint32_t> obs_frame, obs_camera, obs_point;
++  std::vector<double> obs_xy;                // 2 per observation
++  int loss_type = 3;                         // 0 trivial, 1 soft L1, 2 Cauchy, 3 Huber
++  double loss_scale = 1.0;
++  int max_num_iterations = 100;
++  double function_tolerance = 0.0;
++  double gradient_tolerance = 0.0;
++  double parameter_tolerance = 0.0;
++  int max_num_consecutive_invalid_steps = 5;
++  double initial_trust_region_radius = 1e4;
++  double max_trust_region_radius = 1e16;
++  double min_trust_region_radius = 1e-32;
++  double min_relative_decrease = 1e-3;
++  double min_lm_diagonal = 1e-6;
++  double max_lm_diagonal = 1e32;
++  bool jacobi_scaling = true;
++  // Filled by the solver: 0 convergence, 1 no convergence, 2 failure.
++  int termination = 2;
++  double initial_cost = 0.0;
++  double final_cost = 0.0;
++  int iterations = 0;
++};
++
+ struct BundleAdjusterOptions : public OptimizationBaseOptions {
+  public:
+   // Flags for which parameters to optimize
+@@ -26,6 +66,10 @@ struct BundleAdjusterOptions : public OptimizationBaseOptions {
+   // Constrain the minimum number of views per track
+   int min_num_view_per_track = 3;
+ 
++  // Solver used in place of Ceres when set, for problems whose images all have
++  // trivial frames. Returns false to decline: Ceres then solves the problem.
++  std::function<bool(BundleAdjustmentProblem&)> external_solver;
++
+   BundleAdjusterOptions() : OptimizationBaseOptions() {
+     thres_loss_function = 1.;
+     solver_options.max_num_iterations = 200;
+@@ -54,6 +98,14 @@ class BundleAdjuster {
+   // Reset the problem
+   void Reset();
+ 
++  // Hands the problem to options_.external_solver; true if it solved it, with
++  // *usable as Ceres' IsSolutionUsable.
++  bool SolveExternally(std::unordered_map<camera_t, Camera>& cameras,
++                       std::unordered_map<frame_t, Frame>& frames,
++                       std::unordered_map<image_t, Image>& images,
++                       std::unordered_map<track_t, Track>& tracks,
++                       bool* usable);
++
+   // Add tracks to the problem
+   void AddPointToCameraConstraints(
+       std::unordered_map<rig_t, Rig>& rigs,

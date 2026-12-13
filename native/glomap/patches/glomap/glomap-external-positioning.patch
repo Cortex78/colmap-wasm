@@ -1,0 +1,213 @@
+diff --git a/glomap/estimators/global_positioning.cc b/glomap/estimators/global_positioning.cc
+index 298f23d..83cca91 100644
+--- a/glomap/estimators/global_positioning.cc
++++ b/glomap/estimators/global_positioning.cc
+@@ -65,11 +65,34 @@ bool GlobalPositioner::Solve(const ViewGraph& view_graph,
+     AddCameraToCameraConstraints(view_graph, images);
+   }
+ 
++  // With an external solver, the point to camera constraints are only
++  // recorded; Ceres' problem is built from the record if the solver declines.
++  record_only_ = options_.external_solver &&
++                 options_.constraint_type ==
++                     GlobalPositionerOptions::ONLY_POINTS &&
++                 options_.optimize_positions && options_.optimize_points &&
++                 options_.optimize_scales;
++  for (const auto& [image_id, image] : images) {
++    if (record_only_ && image.IsRegistered() && !image.HasTrivialFrame()) {
++      record_only_ = false;
++    }
++  }
++  external_observations_.clear();
++
+   // Add the point to camera constraints to the problem.
+   if (options_.constraint_type != GlobalPositionerOptions::ONLY_CAMERAS) {
+     AddPointToCameraConstraints(rigs, cameras, frames, images, tracks);
+   }
+ 
++  if (record_only_) {
++    record_only_ = false;
++    if (SolveExternally()) {
++      ConvertResults(rigs, frames);
++      return true;
++    }
++    AddRecordedObservations();
++  }
++
+   AddCamerasAndPointsToParameterGroups(rigs, frames, tracks);
+ 
+   // Parameterize the variables, set image poses / tracks / scales to be
+@@ -245,6 +268,11 @@ void GlobalPositioner::AddPointToCameraConstraints(
+                                             0.5 * weight_scale_pt,
+                                             ceres::DO_NOT_TAKE_OWNERSHIP);
+   }
++  uncalibrated_weight_ = 0.5 * weight_scale_pt;
++  calibrated_weight_ = options_.constraint_type ==
++                               GlobalPositionerOptions::POINTS_AND_CAMERAS_BALANCED
++                           ? weight_scale_pt
++                           : 1.0;
+ 
+   if (options_.constraint_type ==
+       GlobalPositionerOptions::POINTS_AND_CAMERAS_BALANCED) {
+@@ -316,7 +344,18 @@ void GlobalPositioner::AddTrackToProblem(
+             : loss_function_ptcam_uncalibrated_.get();
+ 
+     // If the image is not part of a camera rig, use the standard BATA error
+-    if (image.HasTrivialFrame()) {
++    if (record_only_) {
++      external_observations_.push_back(
++          {image.frame_ptr->RigFromWorld().translation.data(),
++           tracks[track_id].xyz.data(),
++           &scale,
++           translation,
++           loss_function == loss_function_ptcam_calibrated_.get()
++               ? calibrated_weight_
++               : uncalibrated_weight_,
++           loss_function});
++      continue;
++    } else if (image.HasTrivialFrame()) {
+       ceres::CostFunction* cost_function =
+           BATAPairwiseDirectionError::Create(translation);
+ 
+@@ -589,4 +628,68 @@ void GlobalPositioner::ConvertResults(
+   }
+ }
+ 
++void GlobalPositioner::AddRecordedObservations() {
++  for (const ExternalObservation& obs : external_observations_) {
++    problem_->AddResidualBlock(BATAPairwiseDirectionError::Create(obs.dir),
++                               obs.loss,
++                               obs.center,
++                               obs.point,
++                               obs.scale);
++    problem_->SetParameterLowerBound(obs.scale, 0, 1e-5);
++  }
++  external_observations_.clear();
++}
++
++bool GlobalPositioner::SolveExternally() {
++  GlobalPositioningProblem problem;
++  std::unordered_map<double*, uint32_t> center_index, point_index;
++  const size_t n = external_observations_.size();
++  problem.obs_center.reserve(n);
++  problem.obs_point.reserve(n);
++  problem.obs_dir.reserve(3 * n);
++  problem.obs_weight.reserve(n);
++  problem.scales.reserve(n);
++  const auto index = [](std::unordered_map<double*, uint32_t>& map,
++                        std::vector<double>& values,
++                        double* block) {
++    const auto [it, inserted] =
++        map.emplace(block, static_cast<uint32_t>(map.size()));
++    if (inserted) values.insert(values.end(), block, block + 3);
++    return it->second;
++  };
++  for (const ExternalObservation& obs : external_observations_) {
++    problem.obs_center.push_back(
++        index(center_index, problem.centers, obs.center));
++    problem.obs_point.push_back(index(point_index, problem.points, obs.point));
++    problem.obs_dir.insert(
++        problem.obs_dir.end(), obs.dir.data(), obs.dir.data() + 3);
++    problem.obs_weight.push_back(obs.weight);
++    problem.scales.push_back(*obs.scale);
++  }
++  // ParameterizeVariables holds the first scale constant.
++  problem.fixed_scale = n > 0 ? 0 : -1;
++  problem.loss_scale = options_.thres_loss_function;
++  problem.max_num_iterations = options_.solver_options.max_num_iterations;
++  problem.function_tolerance = options_.solver_options.function_tolerance;
++
++  LOG(INFO) << "Solving the global positioner problem externally: "
++            << center_index.size() << " centres, " << point_index.size()
++            << " points, " << n << " observations";
++  if (!options_.external_solver(problem)) {
++    LOG(INFO) << "The external solver declined; solving with Ceres";
++    return false;
++  }
++  for (const auto& [block, i] : center_index) {
++    std::copy_n(problem.centers.data() + 3 * i, 3, block);
++  }
++  for (const auto& [block, i] : point_index) {
++    std::copy_n(problem.points.data() + 3 * i, 3, block);
++  }
++  for (size_t k = 0; k < n; ++k) {
++    *external_observations_[k].scale = problem.scales[k];
++  }
++  external_observations_.clear();
++  return true;
++}
++
+ }  // namespace glomap
+diff --git a/glomap/estimators/global_positioning.h b/glomap/estimators/global_positioning.h
+index f5f508d..d922ed2 100644
+--- a/glomap/estimators/global_positioning.h
++++ b/glomap/estimators/global_positioning.h
+@@ -4,8 +4,30 @@
+ #include "glomap/scene/types_sfm.h"
+ #include "glomap/types.h"
+ 
++#include <cstdint>
++#include <functional>
++#include <vector>
++
+ namespace glomap {
+ 
++// The positioning problem as flat arrays, for a solver outside Ceres (the same
++// form as COLMAP 4.2.1's in colmap-wasm). The solver reads the start in
++// centers, points and scales and writes its solution there.
++struct GlobalPositioningProblem {
++  std::vector<double> centers;       // 3 per frame centre
++  std::vector<double> points;        // 3 per point
++  std::vector<double> scales;        // 1 per observation
++  std::vector<uint32_t> obs_center;  // per observation: index into centers
++  std::vector<uint32_t> obs_point;   // per observation: index into points
++  std::vector<double> obs_dir;       // per observation: the ray in the world frame, 3 values
++  std::vector<double> obs_weight;    // per observation: loss weight (ScaledLoss factor)
++  int fixed_scale = 0;               // the scale held constant (gauge), -1 for none
++  double loss_scale = 0.1;           // Huber parameter
++  double scale_lower_bound = 1e-5;
++  int max_num_iterations = 100;
++  double function_tolerance = 1e-5;
++};
++
+ struct GlobalPositionerOptions : public OptimizationBaseOptions {
+   // ONLY_POINTS is recommended
+   enum ConstraintType {
+@@ -44,6 +66,11 @@ struct GlobalPositionerOptions : public OptimizationBaseOptions {
+   double constraint_reweight_scale =
+       1.0;  // only relevant for POINTS_AND_CAMERAS_BALANCED
+ 
++  // Solver used in place of Ceres when set, for ONLY_POINTS problems whose
++  // images all have trivial frames and whose positions, points and scales are
++  // all optimised. Returns false to decline: Ceres then solves the problem.
++  std::function<bool(GlobalPositioningProblem&)> external_solver;
++
+   GlobalPositionerOptions() : OptimizationBaseOptions() {
+     thres_loss_function = 1e-1;
+   }
+@@ -130,6 +157,25 @@ class GlobalPositioner {
+   std::vector<double> scales_;
+ 
+   std::unordered_map<rig_t, double> rig_scales_;
++
++  // Observations recorded for options_.external_solver instead of being added
++  // to Ceres' problem: parameter blocks, ray, loss weight.
++  struct ExternalObservation {
++    double* center;
++    double* point;
++    double* scale;
++    Eigen::Vector3d dir;
++    double weight;
++    ceres::LossFunction* loss;
++  };
++  std::vector<ExternalObservation> external_observations_;
++  bool record_only_ = false;
++  double calibrated_weight_ = 1.0;
++  double uncalibrated_weight_ = 0.5;
++  // Hands the recorded problem to options_.external_solver; true if solved.
++  bool SolveExternally();
++  // Adds the recorded observations to Ceres' problem, as AddTrackToProblem does.
++  void AddRecordedObservations();
+ };
+ 
+ }  // namespace glomap

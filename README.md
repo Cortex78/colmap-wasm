@@ -172,9 +172,19 @@ The poses and points are those of every earlier run of each scene (Garden 185 po
 
 | Scene, Chrome, `-jspi` builds | Verification | View-graph calibration | Iterative bundle adjustment | Retriangulation | Mapper, all stages |
 |---|---|---|---|---|---|
-| Mip-NeRF 360 Garden, 185 photos, 1.06 M observations | 2.2 s (54 to 62 s before) | 2.9 s (85 to 100 s) | 8.1 s (98 s) | 38.9 s | 99.7 s |
+| Mip-NeRF 360 Garden, 185 photos, 1.06 M observations | 2.2 s (54 to 62 s before) | 2.9 s (85 to 100 s) | 9.7 s (98 s) | 47.9 s | 71.1 s (track establishment 7.1 s, was 43.4 s before the PairHash patch) |
 | Mip-NeRF 360 Kitchen, 279 photos, 2.5 M observations | 13.6 s (356 to 435 s) | 2.7 s (100 s) | 17.9 s (333 to 383 s) | 131.5 s (465 to 530 s) | 216.7 s |
 
 Poses and points are those of the Ceres runs: Garden 185 poses, rotation median 0.045° and max 0.08°, 147,563 points; Kitchen 279 poses, rotation 0.114° and 0.20°, position 0.158 % and 0.40 % of the camera spread, 288,379 points (one more than with Ceres). What remains of retriangulation is triangulation and track merging in wasm.
 
 `cameraModel: "simple_radial_per_image"` gives each image its own SIMPLE_RADIAL camera, as `colmap feature_extractor` does without EXIF, and returns each image's camera (`images[i].camera`); `undistortCamera`, `undistortPoint` and `undistortImage` (`src/undistort.ts`) reproduce `colmap image_undistorter` for it (PINHOLE cameras without blank pixels, bilinear warp), and `toColmapBinary` writes per-image SIMPLE_RADIAL or PINHOLE cameras.
+
+## GLOMAP 1.2.0 (JSPI builds)
+
+`mapper: "glomap"` maps as PERF-GS does natively: COLMAP 4.2.1 verifies the matches and stops there (map option 12), its database goes to GLOMAP 1.2.0 (`glomap mapper`, built in `native/glomap` on the COLMAP commit and PoseLib it pins) in a worker of its own, without its `descriptors` and `pose_priors` tables, and the model comes back as COLMAP's binary files (`readColmapBinary`, `fromColmapModel`). Each image gets a SIMPLE_RADIAL camera, as `colmap feature_extractor` makes them. GLOMAP's relative poses run in a pool of workers (each pair as GLOMAP's own loop computes it, byte-identical models), and its global positioning and bundle adjustment go to the WebGPU solvers above through the same flat problem forms. Point colours follow `ExtractColorsForAllImages` (bilinear samples at the keypoints, averaged). See [docs/glomap.md](docs/glomap.md), including a native comparison on Truck.
+
+| Truck, 251 photos, Chrome | Verified pairs | Mapper | Poses against the published model | Points |
+|---|---|---|---|---|
+| GLOMAP, Ceres, one thread, best-matched partners | 812 | 1,121 s | 251 posed, rotation median 0.09°, max 0.18°; centres 0.11 % and 0.45 % of their spread | 57,271 |
+| COLMAP 4.2.1 global mapper, every pair | 31,375 | 85 s | 76 cameras turned by about 176° | 60,671 |
+

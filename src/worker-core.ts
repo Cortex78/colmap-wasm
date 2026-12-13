@@ -5,7 +5,7 @@
 
 import type { ColmapModule } from "../wasm/colmap.mjs";
 import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
-import { finishFeatures, pixels, siftImage } from "./feature-image.ts";
+import { finishFeatures, pixels, siftImage, type AlphaMode } from "./feature-image.ts";
 
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 const describe = (e: unknown) => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
@@ -35,9 +35,9 @@ function check(m: ColmapModule, r: number) {
   return r;
 }
 
-async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, id: number): Promise<FeaturesMessage> {
-  const full = await pixels(data);
-  const img = await siftImage(data, full);
+async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, id: number, alpha: AlphaMode = "ignore"): Promise<FeaturesMessage> {
+  const full = await pixels(data, undefined, undefined, alpha);
+  const img = await siftImage(data, full, alpha);
   const ptr = at(m._malloc(img.rgb.length));
   if (!ptr) throw new Error("out of memory");
   m.HEAPU8.set(img.rgb, ptr);
@@ -176,7 +176,7 @@ async function handle(module: Promise<ColmapModule>, ev: MessageEvent<WorkerRequ
     const m = await module;
     const req = ev.data;
     if (req.kind === "extract") {
-      const r = await extract(m, req.data, req.mask, req.id);
+      const r = await extract(m, req.data, req.mask, req.id, req.alpha ?? "ignore");
       post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer, ...(r.colorSamples ? [r.colorSamples.buffer] : [])]);
     } else {
       const r = await map(m, req);

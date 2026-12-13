@@ -93,6 +93,11 @@ export function defaultWorkers(): number {
 export interface ExtractOptions {
   /** Masks aligned with the images (0 = ignore), as COLMAP's `--ImageReader.mask_path`. */
   masks?: (Blob | null | undefined)[];
+  /**
+   * Images with an alpha channel: "ignore" (default, as COLMAP: colours as stored, alpha dropped) or
+   * "mask" (composited over black, no keypoint on a pixel that is not fully opaque).
+   */
+  alpha?: "ignore" | "mask";
   /** Parallel workers (default: `defaultWorkers()`). */
   workers?: number;
   onProgress?: (done: number, total: number) => void;
@@ -120,7 +125,7 @@ export async function extractFeatures(images: ImageInput[], options: ExtractOpti
       workers.map(async (w) => {
         while (next < images.length) {
           const id = next++;
-          const m = await request<FeaturesMessage>(w, { kind: "extract", id, data: imageData(images[id]), mask: masks?.[id] ?? undefined }, undefined, signal);
+          const m = await request<FeaturesMessage>(w, { kind: "extract", id, data: imageData(images[id]), mask: masks?.[id] ?? undefined, alpha: options.alpha === "mask" ? "mask" : undefined }, undefined, signal);
           const { kind: _k, id: _i, ...features } = m;
           results[id] = features;
           onProgress?.(++done, images.length);

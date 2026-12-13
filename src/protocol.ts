@@ -3,7 +3,7 @@
 import type { Features, PairMatches } from "./types.ts";
 
 export type WorkerRequest =
-  | { kind: "extract"; id: number; data: Blob; mask?: Blob }
+  | { kind: "extract"; id: number; data: Blob; mask?: Blob; alpha?: "mask" }
   | {
       kind: "map";
       width: number;

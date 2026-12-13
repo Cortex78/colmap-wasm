@@ -5,7 +5,20 @@
 /** COLMAP's default SIFT max image size (`FeatureExtractionOptions::EffMaxImageSize`). */
 export const MAX_IMAGE_SIZE = 3200;
 
-export interface Pixels { data: Uint8ClampedArray; W: number; H: number }
+export interface Pixels {
+  data: Uint8ClampedArray;
+  W: number;
+  H: number;
+  /** With alpha "mask" on an image with an alpha channel: its alpha, one byte per pixel. */
+  alpha?: Uint8Array;
+}
+
+/**
+ * What feature extraction does with an image's alpha channel. "ignore" (COLMAP): the colours as
+ * stored, alpha dropped. "mask": the image composited over black (colours multiplied by alpha), and
+ * keypoints dropped where their descriptor reaches a pixel that is not fully opaque.
+ */
+export type AlphaMode = "ignore" | "mask";
 
 /**
  * Whether the image has an alpha channel: PNG colour types 4 and 6, or RGB / palette with a tRNS
@@ -35,9 +48,9 @@ export async function hasAlpha(data: Blob): Promise<boolean> {
 }
 
 /**
- * The colour channels as stored, not multiplied by alpha, with alpha set to 255: COLMAP reads with
- * OpenImageIO's oiio:UnassociatedAlpha and keeps RGB (Bitmap::Read), where a 2D canvas premultiplies.
- * Through WebGL, whose upload can leave alpha unpremultiplied; rows top first.
+ * RGBA as stored, the colour channels not multiplied by alpha: COLMAP reads with OpenImageIO's
+ * oiio:UnassociatedAlpha and keeps RGB (Bitmap::Read), where a 2D canvas premultiplies. Through
+ * WebGL, whose upload can leave alpha unpremultiplied; rows top first.
  */
 function straightRgba(bmp: ImageBitmap): Uint8ClampedArray<ArrayBuffer> {
   const W = bmp.width, H = bmp.height;
@@ -57,17 +70,31 @@ function straightRgba(bmp: ImageBitmap): Uint8ClampedArray<ArrayBuffer> {
   gl.deleteFramebuffer(fb);
   gl.deleteTexture(tex);
   gl.getExtension("WEBGL_lose_context")?.loseContext();
-  for (let i = 3; i < out.length; i += 4) out[i] = 255;
   return out;
 }
 
-export async function pixels(data: Blob, width?: number, height?: number): Promise<Pixels> {
+/**
+ * The image as feature extraction sees it, RGBA with alpha 255, at its own size or reduced to
+ * width x height. An image with an alpha channel: its colours as stored ("ignore"), or composited
+ * over black with its alpha kept aside at full size for the keypoint mask ("mask").
+ */
+export async function pixels(data: Blob, width?: number, height?: number, alpha: AlphaMode = "ignore"): Promise<Pixels> {
   let bmp = await createImageBitmap(data, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
   if (await hasAlpha(data)) {
-    const W0 = bmp.width, H0 = bmp.height, straight = straightRgba(bmp);
+    const W0 = bmp.width, H0 = bmp.height, px = straightRgba(bmp);
     bmp.close();
-    if ((width ?? W0) === W0 && (height ?? H0) === H0) return { data: straight, W: W0, H: H0 };
-    bmp = await createImageBitmap(new ImageData(straight, W0, H0));
+    let a: Uint8Array | undefined;
+    if (alpha === "mask") {
+      a = new Uint8Array(W0 * H0);
+      for (let i = 0; i < a.length; i++) {
+        const v = px[4 * i + 3];
+        a[i] = v;
+        for (let c = 0; c < 3; c++) px[4 * i + c] = Math.round((px[4 * i + c] * v) / 255);
+      }
+    }
+    for (let i = 3; i < px.length; i += 4) px[i] = 255;
+    if ((width ?? W0) === W0 && (height ?? H0) === H0) return { data: px, W: W0, H: H0, alpha: a };
+    bmp = await createImageBitmap(new ImageData(px, W0, H0));
   }
   const W = width ?? bmp.width, H = height ?? bmp.height;
   const ctx = new OffscreenCanvas(W, H).getContext("2d", { willReadFrequently: true })!;
@@ -78,10 +105,10 @@ export async function pixels(data: Blob, width?: number, height?: number): Promi
 }
 
 /** The image SIFT sees: reduced to COLMAP's max size when larger, as RGBA and RGB. */
-export async function siftImage(data: Blob, full: Pixels): Promise<Pixels & { rgb: Uint8Array }> {
+export async function siftImage(data: Blob, full: Pixels, alpha: AlphaMode = "ignore"): Promise<Pixels & { rgb: Uint8Array }> {
   const { W, H } = full;
   const s = Math.min(1, MAX_IMAGE_SIZE / Math.max(W, H));
-  const img = s < 1 ? await pixels(data, Math.round(W * s), Math.round(H * s)) : full;
+  const img = s < 1 ? await pixels(data, Math.round(W * s), Math.round(H * s), alpha) : full;
   const rgb = new Uint8Array(img.W * img.H * 3);
   for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
     rgb[i] = img.data[j];
@@ -92,9 +119,33 @@ export async function siftImage(data: Blob, full: Pixels): Promise<Pixels & { rg
 }
 
 /**
+ * Per pixel, the distance in pixels to the nearest pixel that is not fully opaque (alpha < 255) or to
+ * the outside of the image: a two-pass chamfer transform with steps 1 and sqrt 2 (within 8 %).
+ */
+export function opaqueDistance(alpha: Uint8Array, W: number, H: number): Float32Array {
+  const d = new Float32Array(W * H), D = Math.SQRT2, big = W + H;
+  for (let i = 0; i < d.length; i++) d[i] = alpha[i] === 255 ? big : 0;
+  const at = (x: number, y: number) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : d[y * W + x]);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (d[i] === 0) continue;
+      d[i] = Math.min(d[i], at(x - 1, y) + 1, at(x, y - 1) + 1, at(x - 1, y - 1) + D, at(x + 1, y - 1) + D);
+    }
+  for (let y = H - 1; y >= 0; y--)
+    for (let x = W - 1; x >= 0; x--) {
+      const i = y * W + x;
+      if (d[i] === 0) continue;
+      d[i] = Math.min(d[i], at(x + 1, y) + 1, at(x, y + 1) + 1, at(x + 1, y + 1) + D, at(x - 1, y + 1) + D);
+    }
+  return d;
+}
+
+/**
  * The features of `n` keypoints found on `img` (COLMAP FeatureKeypoint rows and uint8 descriptors):
  * keypoints scaled back to the full image (ScaleKeypoints), masked (MaskFeatures: keypoints on 0
- * pixels dropped), with the colour under each and its bilinear samples for the model's points.
+ * pixels dropped; with alpha "mask", those whose descriptor reaches a pixel that is not fully opaque
+ * too), with the colour under each and its bilinear samples for the model's points.
  */
 export async function finishFeatures(full: Pixels, img: Pixels, kp: Float32Array, desc: Uint8Array, n: number, maskData: Blob | undefined) {
   const { W, H } = full;
@@ -111,10 +162,15 @@ export async function finishFeatures(full: Pixels, img: Pixels, kp: Float32Array
     }
   }
   const mask = maskData ? (await pixels(maskData, W, H)).data : null;
+  // Alpha "mask": a keypoint stays only if its descriptor's support (a square of 6 sigma on each side
+  // of it, COLMAP's 4 x 4 bins of 3 sigma) lies on fully opaque pixels, so that no descriptor sees the
+  // colour under the transparency or the silhouette against it.
+  const clear = full.alpha ? opaqueDistance(full.alpha, W, H) : null;
   const keep: number[] = [];
   for (let i = 0; i < n; i++) {
     const x = Math.trunc(kp[6 * i]), y = Math.trunc(kp[6 * i + 1]);
     if (mask && (x < 0 || y < 0 || x >= W || y >= H || mask[(y * W + x) * 4] === 0)) continue;
+    if (clear && (x < 0 || y < 0 || x >= W || y >= H || clear[y * W + x] <= 6 * Math.hypot(kp[6 * i + 2], kp[6 * i + 4]))) continue;
     keep.push(i);
   }
   const out = {

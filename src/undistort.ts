@@ -90,12 +90,16 @@ export function undistortPoint(c: Camera, und: Camera, x: number, y: number): [n
 /**
  * WarpImageBetweenCameras from `c` to `und` (bilinear, black outside), RGB or RGBA in, RGBA out; warps at
  * the source size and rescales only if the target is under half of it, which undistortion with
- * these options never asks.
+ * these options never asks. Alpha 255 throughout, as COLMAP writes RGB; with `alpha` and an RGBA
+ * source, the alpha channel is warped with the colours (pass premultiplied colours) and the pixels
+ * outside the source are transparent.
  */
 export function undistortImage(
   src: { data: Uint8ClampedArray | Uint8Array; width: number; height: number; channels?: 3 | 4 }, c: Camera, und: Camera,
+  { alpha = false }: { alpha?: boolean } = {},
 ): Uint8ClampedArray {
   const W = src.width, H = src.height, out = new Uint8ClampedArray(4 * und.width * und.height), d = src.data, n = src.channels ?? 4;
+  const warpAlpha = alpha && n === 4, channels = warpAlpha ? 4 : 3;
   const fx = und.focal, fy = und.focalY ?? und.focal, k = c.model === "SIMPLE_RADIAL" ? c.k ?? 0 : 0;
   for (let y = 0; y < und.height; y++) {
     const v = (y + 0.5 - und.cy) / fy;
@@ -104,12 +108,12 @@ export function undistortImage(
       const radial = k * (u * u + v * v);
       const sx = c.focal * (u + u * radial) + c.cx - 0.5, sy = c.focal * (v + v * radial) + c.cy - 0.5;
       const o = 4 * (y * und.width + x);
-      out[o + 3] = 255;
+      out[o + 3] = warpAlpha ? 0 : 255;
       const x0 = Math.floor(sx), y0 = Math.floor(sy);
       if (x0 < 0 || x0 + 1 >= W || y0 < 0 || y0 + 1 >= H) continue;
       const dx = sx - x0, dy = sy - y0, dx1 = 1 - dx, dy1 = 1 - dy;
       const p00 = n * (y0 * W + x0), p01 = p00 + n, p10 = p00 + n * W, p11 = p10 + n;
-      for (let ch = 0; ch < 3; ch++) {
+      for (let ch = 0; ch < channels; ch++) {
         const v0 = dx1 * d[p00 + ch] + dx * d[p01 + ch], v1 = dx1 * d[p10 + ch] + dx * d[p11 + ch];
         out[o + ch] = Math.round(Math.fround(dy1 * v0 + dy * v1));
       }

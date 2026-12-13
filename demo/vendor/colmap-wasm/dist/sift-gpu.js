@@ -384,7 +384,7 @@ export class SiftGpu {
         this.device = device;
         this.own = own;
         const storage = (n, extra = 0) => device.createBuffer({ size: n, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | extra });
-        this.count = storage(4);
+        this.count = storage(16);
         this.list = storage(this.listCap * 32);
         const defs = [
             ["up", UPSAMPLE, ["r", "w"]],
@@ -459,9 +459,10 @@ export class SiftGpu {
         this.des = this.storage(this.featCap * 512);
     }
     async read(buf, bytes) {
-        const staging = this.device.createBuffer({ size: Math.max(16, Math.ceil(bytes / 4) * 4), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        const size = Math.ceil(bytes / 4) * 4;
+        const staging = this.device.createBuffer({ size: Math.max(16, size), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
         const enc = this.device.createCommandEncoder();
-        enc.copyBufferToBuffer(buf, 0, staging, 0, staging.size);
+        enc.copyBufferToBuffer(buf, 0, staging, 0, size);
         this.device.queue.submit([enc.finish()]);
         await staging.mapAsync(GPUMapMode.READ);
         const out = staging.getMappedRange().slice(0, bytes);

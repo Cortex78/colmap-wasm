@@ -449,6 +449,48 @@ for (const [label, gfile, cfile] of glomaps) {
   ok(registered === s.cams.length && est.size === s.cams.length && median(rot) < 0.5 && scaleErr < 0.01 && npts > 1000 && ncams === s.cams.length,
     `glomap mapper: ${registered} of ${s.cams.length} registered, ${ncams} cameras, ${npts} points, rotation median ${median(rot).toFixed(3)} deg, distance ${(100 * scaleErr).toFixed(3)} %, ${((performance.now() - t) / 1000).toFixed(1)} s`);
   g._gl_end();
+
+  // The relative poses outside (option 1, Module.relposeSolver), here each pair through gl_relpose of
+  // another instance as the browser's workers do: the same model, byte for byte.
+  const helper = await createGlomap({ print: () => {}, printErr: () => {} });
+  let main = null, handed = 0;
+  const g2 = await createGlomap({
+    print: () => {}, printErr: () => {},
+    relposeSolver: async (desc) => {
+      const d = main.HEAPF64.slice(desc / 8, desc / 8 + 6), [camN, imgN, pairN, resN] = [0, 1, 2, 3].map((k) => helper._gl_relpose_sizes(k));
+      const imgs = main.HEAPF64.slice(d[2] / 8, d[2] / 8 + imgN * d[1]), pairs = main.HEAPF64.slice(d[3] / 8, d[3] / 8 + pairN * d[0]);
+      const cam = at(helper._malloc(16 * camN)), out = at(helper._malloc(8 * resN));
+      for (let k = 0; k < d[0]; k++) {
+        const [i1, i2, addr, n] = pairs.subarray(pairN * k, pairN * k + 4);
+        const f = (i) => main.HEAPF64.subarray(imgs[imgN * i] / 8, imgs[imgN * i] / 8 + 2 * imgs[imgN * i + 1]);
+        const mt = main.HEAP32.subarray(addr / 4, addr / 4 + 2 * n), f1 = f(i1), f2 = f(i2);
+        const p = at(helper._malloc(32 * n + 16));
+        for (let i = 0; i < n; i++) {
+          helper.HEAPF64.set([f1[2 * mt[i]], f1[2 * mt[i] + 1]], p / 8 + 2 * i);
+          helper.HEAPF64.set([f2[2 * mt[n + i]], f2[2 * mt[n + i] + 1]], p / 8 + 2 * n + 2 * i);
+        }
+        helper.HEAPF64.set(imgs.subarray(imgN * i1 + 2, imgN * i1 + 2 + camN), cam / 8);
+        helper.HEAPF64.set(imgs.subarray(imgN * i2 + 2, imgN * i2 + 2 + camN), cam / 8 + camN);
+        helper._gl_relpose(cam, p, p + 16 * n, n, out);
+        main.HEAPF64.set(helper.HEAPF64.subarray(out / 8, out / 8 + resN), d[4] / 8 + resN * k);
+        helper._free(p);
+        handed++;
+      }
+      return true;
+    },
+  });
+  main = g2;
+  const dp2 = at(g2._malloc(db.length));
+  g2.HEAPU8.set(db, dp2);
+  g2._gl_option(1, 2);
+  const registered2 = await g2._gl_run(dp2, db.length);
+  g2._free(dp2);
+  const same = [0, 1, 2].every((i) => {
+    const b = g2.HEAPU8.slice(at(g2._gl_res_file(i)), at(g2._gl_res_file(i)) + g2._gl_res_file_size(i));
+    return b.length === [cams, imgs, pts][i].length && b.every((v, k) => v === [cams, imgs, pts][i][k]);
+  });
+  ok(registered2 === registered && handed > 0 && same, `relative poses through gl_relpose (${handed} pairs): the same model files`);
+  g2._gl_end();
 }
 
 if (failures) {

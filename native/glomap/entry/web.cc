@@ -3,6 +3,8 @@
 // binary files. A C API; results stay valid until the next gl_run or gl_end.
 #include "mapper.h"
 
+#include "glomap/estimators/relpose_estimation.h"
+
 #include <colmap/util/file.h>
 
 #include <emscripten/emscripten.h>
@@ -16,9 +18,16 @@
 
 namespace {
 
+// gl_option keys.
+enum GlOption {
+  kVerbose = 0,       // glog level 2
+  kRelposeWorkers = 1,  // > 0: relative poses in this many workers (JSPI builds, Module.relposeSolver)
+  kNumGlOptions = 4,
+};
+
 std::string g_error;
 std::vector<uint8_t> g_files[3];  // cameras.bin, images.bin, points3D.bin
-double g_options[4];
+double g_options[kNumGlOptions];
 
 template <typename F>
 int Guard(F&& f) {
@@ -57,15 +66,97 @@ std::vector<uint8_t> ReadFile(const std::string& path) {
   return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// Relative poses outside (glomap::RelativePoseEstimationOptions::external_estimator). The descriptor
+// (doubles): pairs, images, then the addresses of the image table (kImageValues per image: the
+// features' address and count, then the camera as kCameraValues), the pair table (image indices,
+// the matches' address (int32, n × 2 column-major) and count) and the results (kResultValues per
+// pair: 1 if estimated, the rotation x, y, z, w, the translation), and the workers.
+constexpr int kCameraValues = 16;  // model id, width, height, number of params, params (at most 12)
+constexpr int kImageValues = 2 + kCameraValues;
+constexpr int kPairValues = 4;
+constexpr int kResultValues = 8;
+
+void PackCamera(const glomap::Camera& camera, double* out) {
+  if (camera.params.size() > kCameraValues - 4) throw std::runtime_error("camera with too many parameters");
+  out[0] = static_cast<double>(camera.model_id);
+  out[1] = static_cast<double>(camera.width);
+  out[2] = static_cast<double>(camera.height);
+  out[3] = static_cast<double>(camera.params.size());
+  for (size_t i = 0; i < camera.params.size(); ++i) out[4 + i] = camera.params[i];
+}
+
+glomap::Camera UnpackCamera(const double* in) {
+  colmap::Camera camera;
+  camera.model_id = static_cast<colmap::CameraModelId>(static_cast<int>(in[0]));
+  camera.width = static_cast<size_t>(in[1]);
+  camera.height = static_cast<size_t>(in[2]);
+  camera.params.assign(in + 4, in + 4 + static_cast<int>(in[3]));
+  return glomap::Camera(camera);
+}
+
+#ifdef COLMAP_WASM_JSPI
+EM_ASYNC_JS(int, gl_relpose_js, (const double* desc), {
+  const solver = Module["relposeSolver"];
+  if (!solver) return 0;
+  return (await solver(Number(desc))) ? 1 : 0;
+});
+
+bool EstimateRelativePosesExternally(glomap::ViewGraph& view_graph,
+                                     std::unordered_map<glomap::camera_t, glomap::Camera>& cameras,
+                                     std::unordered_map<glomap::image_t, glomap::Image>& images,
+                                     const std::vector<glomap::image_pair_t>& pair_ids) {
+  const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
+  std::unordered_map<glomap::image_t, int> index;
+  std::vector<double> image_table;
+  const auto image_index = [&](glomap::image_t id) {
+    const auto it = index.find(id);
+    if (it != index.end()) return it->second;
+    const glomap::Image& image = images.at(id);
+    const int k = static_cast<int>(index.size());
+    index.emplace(id, k);
+    image_table.resize(image_table.size() + kImageValues);
+    double* v = image_table.data() + image_table.size() - kImageValues;
+    v[0] = addr(image.features.data());
+    v[1] = static_cast<double>(image.features.size());
+    PackCamera(cameras.at(image.camera_id), v + 2);
+    return k;
+  };
+  std::vector<double> pair_table(kPairValues * pair_ids.size());
+  for (size_t k = 0; k < pair_ids.size(); ++k) {
+    const glomap::ImagePair& pair = view_graph.image_pairs.at(pair_ids[k]);
+    double* v = pair_table.data() + kPairValues * k;
+    v[0] = image_index(pair.image_id1);
+    v[1] = image_index(pair.image_id2);
+    v[2] = addr(pair.matches.data());
+    v[3] = static_cast<double>(pair.matches.rows());
+  }
+  std::vector<double> results(kResultValues * pair_ids.size(), 0.0);
+  double desc[6] = {static_cast<double>(pair_ids.size()), static_cast<double>(index.size()), addr(image_table.data()),
+                    addr(pair_table.data()), addr(results.data()), g_options[kRelposeWorkers]};
+  if (gl_relpose_js(desc) != 1) return false;
+  for (size_t k = 0; k < pair_ids.size(); ++k) {
+    glomap::ImagePair& pair = view_graph.image_pairs.at(pair_ids[k]);
+    const double* r = results.data() + kResultValues * k;
+    if (r[0] != 1) {
+      pair.is_valid = false;
+      continue;
+    }
+    pair.cam2_from_cam1.rotation.coeffs() << r[1], r[2], r[3], r[4];
+    pair.cam2_from_cam1.translation << r[5], r[6], r[7];
+  }
+  return true;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
 
 EMSCRIPTEN_KEEPALIVE const char* gl_error() { return g_error.c_str(); }
 
-/** Option for the next gl_run: 0 verbose (glog level 2). */
+/** Option for the next gl_run (GlOption): 0 verbose (glog level 2), 1 relative-pose workers. */
 EMSCRIPTEN_KEEPALIVE int gl_option(int key, double value) {
-  if (key < 0 || key >= 4) return -1;
+  if (key < 0 || key >= kNumGlOptions) return -1;
   g_options[key] = value;
   return 0;
 }
@@ -81,7 +172,11 @@ EMSCRIPTEN_KEEPALIVE int gl_run(const uint8_t* db, int size) {
     }
     DropTables("/database.db");
     colmap::CreateDirIfNotExists("/sparse", true);
-    const int registered = glomap_web::RunGlomapMapper("/database.db", "/sparse", glomap::GlobalMapperOptions());
+    glomap::GlobalMapperOptions options;
+#ifdef COLMAP_WASM_JSPI
+    if (g_options[kRelposeWorkers] > 0) options.opt_relpose.external_estimator = EstimateRelativePosesExternally;
+#endif
+    const int registered = glomap_web::RunGlomapMapper("/database.db", "/sparse", options);
     if (registered < 0) throw std::runtime_error("the database has no image pairs");
     const char* names[3] = {"cameras.bin", "images.bin", "points3D.bin"};
     for (int i = 0; i < 3; ++i) g_files[i] = ReadFile(std::string("/sparse/0/") + names[i]);
@@ -93,6 +188,35 @@ EMSCRIPTEN_KEEPALIVE int gl_run(const uint8_t* db, int size) {
 /** The model's files: 0 cameras.bin, 1 images.bin, 2 points3D.bin. */
 EMSCRIPTEN_KEEPALIVE const uint8_t* gl_res_file(int which) { return g_files[which].data(); }
 EMSCRIPTEN_KEEPALIVE int gl_res_file_size(int which) { return static_cast<int>(g_files[which].size()); }
+
+/**
+ * One pair's relative pose, as GLOMAP's EstimateRelativePoses computes it (for the workers of
+ * Module.relposeSolver): two packed cameras (2 × kCameraValues), the matched points (n × 2 each),
+ * kResultValues out. 0 if estimated, 1 if the estimation threw.
+ */
+EMSCRIPTEN_KEEPALIVE int gl_relpose(const double* cameras, const double* points1, const double* points2, int n,
+                                    double* out) {
+  std::vector<Eigen::Vector2d> p1(n), p2(n);
+  for (int i = 0; i < n; ++i) {
+    p1[i] = Eigen::Vector2d(points1[2 * i], points1[2 * i + 1]);
+    p2[i] = Eigen::Vector2d(points2[2 * i], points2[2 * i + 1]);
+  }
+  colmap::Rigid3d rel;
+  const bool ok = glomap::EstimateRelativePose(UnpackCamera(cameras), UnpackCamera(cameras + kCameraValues), p1, p2,
+                                               glomap::RelativePoseEstimationOptions(), &rel);
+  out[0] = ok ? 1 : 0;
+  if (ok) {
+    for (int i = 0; i < 4; ++i) out[1 + i] = rel.rotation.coeffs()[i];
+    for (int i = 0; i < 3; ++i) out[5 + i] = rel.translation[i];
+  }
+  return ok ? 0 : 1;
+}
+
+/** Sizes in doubles: 0 a packed camera, 1 an image table entry, 2 a pair table entry, 3 a result. */
+EMSCRIPTEN_KEEPALIVE int gl_relpose_sizes(int which) {
+  const int sizes[4] = {kCameraValues, kImageValues, kPairValues, kResultValues};
+  return which >= 0 && which < 4 ? sizes[which] : -1;
+}
 
 EMSCRIPTEN_KEEPALIVE void gl_end() {
   for (auto& f : g_files) std::vector<uint8_t>().swap(f);

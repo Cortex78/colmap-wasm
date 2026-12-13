@@ -88,7 +88,18 @@ const common = A.images.filter((im) => byName.has(im.name));
 console.log(`images: A ${A.images.length}, B ${B.images.length}, common ${common.length}`);
 console.log(`points: A ${A.points.length}, B ${B.points.length} (${((100 * (B.points.length - A.points.length)) / A.points.length).toFixed(2)} %)`);
 const cA = common.map((im) => centre(im.R, im.t)), cB = common.map((im) => centre(byName.get(im.name).R, byName.get(im.name).t));
-const sim = similarity(cA, cB);
+// Robust: refit on the cameras within 5 times the median residual, twice.
+let sim = similarity(cA, cB), inl = cA.map((_, i) => i);
+for (let pass = 0; pass < 2; pass++) {
+  const res = cB.map((b, i) => {
+    const m = sim.R.map((r, k) => sim.s * (r[0] * b[0] + r[1] * b[1] + r[2] * b[2]) + sim.t[k]);
+    return Math.hypot(m[0] - cA[i][0], m[1] - cA[i][1], m[2] - cA[i][2]);
+  });
+  const cut = 5 * median(res);
+  inl = res.map((r, i) => (r <= cut ? i : -1)).filter((i) => i >= 0);
+  sim = similarity(inl.map((i) => cA[i]), inl.map((i) => cB[i]));
+}
+console.log(`similarity fitted on ${inl.length} of ${cA.length} cameras`);
 const mean = [0, 1, 2].map((c) => cA.reduce((s, p) => s + p[c], 0) / cA.length);
 const extent = median(cA.map((p) => Math.hypot(p[0] - mean[0], p[1] - mean[1], p[2] - mean[2])));
 const pos = [], rot = [];
@@ -104,6 +115,19 @@ common.forEach((im, i) => {
 });
 console.log(`centres (of the median distance to their mean): median ${(100 * median(pos)).toFixed(4)} %, max ${(100 * max(pos)).toFixed(4)} %`);
 console.log(`rotations (deg): median ${median(rot).toFixed(4)}, max ${max(rot).toFixed(4)}`);
+// Alignment-free: relative rotations of every pair of cameras, A against B.
+const relErr = [];
+const mul = (X, Y, tx, ty) => [0, 1, 2].map((r) => [0, 1, 2].map((c) => [0, 1, 2].reduce((acc, k) => acc + (tx ? X[3 * k + r] : X[3 * r + k]) * (ty ? Y[3 * c + k] : Y[3 * k + c]), 0)));
+for (let i = 0; i < common.length; i += 1)
+  for (let j = i + 1; j < common.length; j += 7) {
+    const a = mul(common[i].R, common[j].R, false, true), bi = byName.get(common[i].name).R, bj = byName.get(common[j].name).R, b = mul(bi, bj, false, true);
+    let tr = 0;
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) tr += a[r][c] * b[r][c];
+    relErr.push((Math.acos(Math.min(1, Math.max(-1, (tr - 1) / 2))) * 180) / Math.PI);
+  }
+console.log(`relative rotations (deg, ${relErr.length} pairs): median ${median(relErr).toFixed(4)}, 90th percentile ${[...relErr].sort((x, y) => x - y)[Math.floor(0.9 * relErr.length)].toFixed(4)}, max ${max(relErr).toFixed(4)}`);
+const worst = common.map((im, i) => [im.name, pos[i], rot[i]]).sort((x, y) => y[1] - x[1]).slice(0, 5);
+console.log(`worst centres: ${worst.map(([n, p, r]) => `${n} ${(100 * p).toFixed(2)} % ${r.toFixed(2)} deg`).join("; ")}`);
 const df = [], dk = [];
 for (const im of common) {
   const a = A.cameras.get(im.cameraId), b = B.cameras.get(byName.get(im.name).cameraId);

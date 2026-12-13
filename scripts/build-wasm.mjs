@@ -87,10 +87,11 @@ if (flag("GLOMAP")) {
   writeFileSync(join(out, `${gname}.d.mts`), `export interface GlomapModule {
   HEAPU8: Uint8Array;
   HEAPF64: Float64Array;
+  HEAP32: Int32Array;
   _malloc(size: number): number;
   _free(ptr: number): void;
   _gl_error(): number;
-  /** Option for the next run: 0 verbose. */
+  /** Option for the next run: 0 verbose, 1 relative-pose workers (relposeSolver). */
   _gl_option(key: number, value: number): number;
   /** \`glomap mapper\` on an SQLite database's bytes; the number of registered images, -1 on error (a Promise in JSPI builds). */
   _gl_run(db: number, size: number): number | Promise<number>;
@@ -98,6 +99,10 @@ if (flag("GLOMAP")) {
   _gl_res_file(which: number): number;
   _gl_res_file_size(which: number): number;
   _gl_end(): void;
+  /** One pair's relative pose (for the workers of relposeSolver); 0 if estimated. */
+  _gl_relpose(cameras: number, points1: number, points2: number, n: number, out: number): number;
+  /** Sizes in doubles: 0 a packed camera, 1 an image table entry, 2 a pair table entry, 3 a result. */
+  _gl_relpose_sizes(which: number): number;
   UTF8ToString(ptr: number): string;
 }
 export default function createModule(options?: {
@@ -105,6 +110,8 @@ export default function createModule(options?: {
   printErr?: (s: string) => void;
   onAbort?: (what: unknown) => void;
   locateFile?: (path: string, prefix: string) => string;
+  /** Estimates the relative poses at a descriptor address elsewhere (JSPI builds, option 1); false declines. */
+  relposeSolver?: (descriptor: number) => Promise<boolean>;
 }): Promise<GlomapModule>;
 `);
   console.log(`GLOMAP ${gname} → ${out}`);

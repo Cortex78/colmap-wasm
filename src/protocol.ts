@@ -43,6 +43,8 @@ export interface GlomapRequest {
   kind: "glomap";
   database: Uint8Array;
   verbose?: boolean;
+  /** Workers for the relative poses (src/glomap-relpose-pool.ts); 0 keeps them in GLOMAP's worker. */
+  relposeWorkers?: number;
 }
 
 /** From the GLOMAP worker: the number of registered images and the model as COLMAP's binary files. */

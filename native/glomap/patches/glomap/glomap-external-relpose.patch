@@ -1,0 +1,220 @@
+diff --git a/glomap/estimators/relpose_estimation.cc b/glomap/estimators/relpose_estimation.cc
+index 0a8b5fc..4da460e 100644
+--- a/glomap/estimators/relpose_estimation.cc
++++ b/glomap/estimators/relpose_estimation.cc
+@@ -6,6 +6,73 @@
+ 
+ namespace glomap {
+ 
++bool EstimateRelativePose(const Camera& camera1,
++                          const Camera& camera2,
++                          std::vector<Eigen::Vector2d>& points2D_1,
++                          std::vector<Eigen::Vector2d>& points2D_2,
++                          const RelativePoseEstimationOptions& options,
++                          Rigid3d* cam2_from_cam1) {
++  thread_local std::vector<char> inliers;
++  poselib::Camera camera_poselib1 = ColmapCameraToPoseLibCamera(camera1);
++  poselib::Camera camera_poselib2 = ColmapCameraToPoseLibCamera(camera2);
++  bool valid_camera_model =
++      (camera_poselib1.model_id >= 0 && camera_poselib2.model_id >= 0);
++
++  // If the camera model is not supported by poselib
++  if (!valid_camera_model) {
++    // Undistort points
++    // Note that here, we still rescale by the focal length (to avoid
++    // change the RANSAC threshold)
++    Eigen::Matrix2d K1_new = Eigen::Matrix2d::Zero();
++    Eigen::Matrix2d K2_new = Eigen::Matrix2d::Zero();
++    K1_new(0, 0) = camera1.FocalLengthX();
++    K1_new(1, 1) = camera1.FocalLengthY();
++    K2_new(0, 0) = camera2.FocalLengthX();
++    K2_new(1, 1) = camera2.FocalLengthY();
++    for (size_t idx = 0; idx < points2D_1.size(); idx++) {
++      points2D_1[idx] = K1_new * camera1.CamFromImg(points2D_1[idx])
++                                     .value_or(Eigen::Vector2d::Zero());
++      points2D_2[idx] = K2_new * camera2.CamFromImg(points2D_2[idx])
++                                     .value_or(Eigen::Vector2d::Zero());
++    }
++
++    // Reset the camera to be the pinhole camera with original focal
++    // length and zero principal point
++    camera_poselib1 = poselib::Camera(
++        "PINHOLE",
++        {camera1.FocalLengthX(), camera1.FocalLengthY(), 0., 0.},
++        camera1.width,
++        camera1.height);
++    camera_poselib2 = poselib::Camera(
++        "PINHOLE",
++        {camera2.FocalLengthX(), camera2.FocalLengthY(), 0., 0.},
++        camera2.width,
++        camera2.height);
++  }
++  inliers.clear();
++  poselib::CameraPose pose_rel_calc;
++  try {
++    poselib::estimate_relative_pose(points2D_1,
++                                    points2D_2,
++                                    camera_poselib1,
++                                    camera_poselib2,
++                                    options.ransac_options,
++                                    options.bundle_options,
++                                    &pose_rel_calc,
++                                    &inliers);
++  } catch (const std::exception& e) {
++    LOG(ERROR) << "Error in relative pose estimation: " << e.what();
++    return false;
++  }
++
++  // Convert the relative pose to the glomap format
++  for (int i = 0; i < 4; i++) {
++    cam2_from_cam1->rotation.coeffs()[i] = pose_rel_calc.q[(i + 1) % 4];
++  }
++  cam2_from_cam1->translation = pose_rel_calc.t;
++  return true;
++}
++
+ void EstimateRelativePoses(ViewGraph& view_graph,
+                            std::unordered_map<camera_t, Camera>& cameras,
+                            std::unordered_map<image_t, Image>& images,
+@@ -16,6 +83,12 @@ void EstimateRelativePoses(ViewGraph& view_graph,
+     valid_pair_ids.push_back(image_pair_id);
+   }
+ 
++  if (options.external_estimator &&
++      options.external_estimator(view_graph, cameras, images, valid_pair_ids)) {
++    LOG(INFO) << "Estimating relative pose done";
++    return;
++  }
++
+   const int64_t num_image_pairs = valid_pair_ids.size();
+   const int64_t kNumChunks = 10;
+   const int64_t interval =
+@@ -36,7 +109,6 @@ void EstimateRelativePoses(ViewGraph& view_graph,
+         // Define as thread-local to reuse memory allocation in different tasks.
+         thread_local std::vector<Eigen::Vector2d> points2D_1;
+         thread_local std::vector<Eigen::Vector2d> points2D_2;
+-        thread_local std::vector<char> inliers;
+ 
+         ImagePair& image_pair =
+             view_graph.image_pairs[valid_pair_ids[pair_idx]];
+@@ -46,10 +118,6 @@ void EstimateRelativePoses(ViewGraph& view_graph,
+ 
+         const Camera& camera1 = cameras[image1.camera_id];
+         const Camera& camera2 = cameras[image2.camera_id];
+-        poselib::Camera camera_poselib1 = ColmapCameraToPoseLibCamera(camera1);
+-        poselib::Camera camera_poselib2 = ColmapCameraToPoseLibCamera(camera2);
+-        bool valid_camera_model =
+-            (camera_poselib1.model_id >= 0 && camera_poselib2.model_id >= 0);
+ 
+         // Collect the original 2D points
+         points2D_1.clear();
+@@ -58,60 +126,14 @@ void EstimateRelativePoses(ViewGraph& view_graph,
+           points2D_1.push_back(image1.features[matches(idx, 0)]);
+           points2D_2.push_back(image2.features[matches(idx, 1)]);
+         }
+-        // If the camera model is not supported by poselib
+-        if (!valid_camera_model) {
+-          // Undistort points
+-          // Note that here, we still rescale by the focal length (to avoid
+-          // change the RANSAC threshold)
+-          Eigen::Matrix2d K1_new = Eigen::Matrix2d::Zero();
+-          Eigen::Matrix2d K2_new = Eigen::Matrix2d::Zero();
+-          K1_new(0, 0) = camera1.FocalLengthX();
+-          K1_new(1, 1) = camera1.FocalLengthY();
+-          K2_new(0, 0) = camera2.FocalLengthX();
+-          K2_new(1, 1) = camera2.FocalLengthY();
+-          for (size_t idx = 0; idx < matches.rows(); idx++) {
+-            points2D_1[idx] = K1_new * camera1.CamFromImg(points2D_1[idx])
+-                                           .value_or(Eigen::Vector2d::Zero());
+-            points2D_2[idx] = K2_new * camera2.CamFromImg(points2D_2[idx])
+-                                           .value_or(Eigen::Vector2d::Zero());
+-          }
+-
+-          // Reset the camera to be the pinhole camera with original focal
+-          // length and zero principal point
+-          camera_poselib1 = poselib::Camera(
+-              "PINHOLE",
+-              {camera1.FocalLengthX(), camera1.FocalLengthY(), 0., 0.},
+-              camera1.width,
+-              camera1.height);
+-          camera_poselib2 = poselib::Camera(
+-              "PINHOLE",
+-              {camera2.FocalLengthX(), camera2.FocalLengthY(), 0., 0.},
+-              camera2.width,
+-              camera2.height);
+-        }
+-        inliers.clear();
+-        poselib::CameraPose pose_rel_calc;
+-        try {
+-          poselib::estimate_relative_pose(points2D_1,
+-                                          points2D_2,
+-                                          camera_poselib1,
+-                                          camera_poselib2,
+-                                          options.ransac_options,
+-                                          options.bundle_options,
+-                                          &pose_rel_calc,
+-                                          &inliers);
+-        } catch (const std::exception& e) {
+-          LOG(ERROR) << "Error in relative pose estimation: " << e.what();
++        if (!EstimateRelativePose(camera1,
++                                  camera2,
++                                  points2D_1,
++                                  points2D_2,
++                                  options,
++                                  &image_pair.cam2_from_cam1)) {
+           image_pair.is_valid = false;
+-          return;
+-        }
+-
+-        // Convert the relative pose to the glomap format
+-        for (int i = 0; i < 4; i++) {
+-          image_pair.cam2_from_cam1.rotation.coeffs()[i] =
+-              pose_rel_calc.q[(i + 1) % 4];
+         }
+-        image_pair.cam2_from_cam1.translation = pose_rel_calc.t;
+       });
+     }
+ 
+diff --git a/glomap/estimators/relpose_estimation.h b/glomap/estimators/relpose_estimation.h
+index 9f219c9..13a9e96 100644
+--- a/glomap/estimators/relpose_estimation.h
++++ b/glomap/estimators/relpose_estimation.h
+@@ -4,6 +4,9 @@
+ 
+ #include <PoseLib/types.h>
+ 
++#include <functional>
++#include <vector>
++
+ namespace glomap {
+ 
+ struct RelativePoseEstimationOptions {
+@@ -11,9 +14,28 @@ struct RelativePoseEstimationOptions {
+   poselib::RansacOptions ransac_options;
+   poselib::BundleOptions bundle_options;
+ 
++  // Estimates the relative poses of the given pairs elsewhere (e.g. in a pool
++  // of workers, each pair as EstimateRelativePose does) and sets their
++  // cam2_from_cam1, or is_valid = false where the estimation threw. Returning
++  // false declines: the pairs are estimated here.
++  std::function<bool(ViewGraph& view_graph,
++                     std::unordered_map<camera_t, Camera>& cameras,
++                     std::unordered_map<image_t, Image>& images,
++                     const std::vector<image_pair_t>& pair_ids)>
++      external_estimator;
++
+   RelativePoseEstimationOptions() { ransac_options.max_iterations = 50000; }
+ };
+ 
++// One pair: the relative pose from the matched points of two cameras. False
++// if the estimation threw (the pair is then invalid).
++bool EstimateRelativePose(const Camera& camera1,
++                          const Camera& camera2,
++                          std::vector<Eigen::Vector2d>& points2D_1,
++                          std::vector<Eigen::Vector2d>& points2D_2,
++                          const RelativePoseEstimationOptions& options,
++                          Rigid3d* cam2_from_cam1);
++
+ void EstimateRelativePoses(ViewGraph& view_graph,
+                            std::unordered_map<camera_t, Camera>& cameras,
+                            std::unordered_map<image_t, Image>& images,

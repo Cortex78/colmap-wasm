@@ -29,6 +29,11 @@ dep() { local name=$1 src=$2; shift 2; [ -f $B/$name.done ] && return
   echo "== $name"; emcmake cmake -S $src -B $B/$name "${common[@]}" "$@" > $B/$name.log 2>&1 || { tail -30 $B/$name.log; exit 1; }
   cmake --build $B/$name --target install >> $B/$name.log 2>&1 || { grep -iE "error" $B/$name.log | head -20; tail -20 $B/$name.log; exit 1; }
   touch $B/$name.done; }
+# SIMD=2: Eigen 3.4.0 takes x86 inline assembly for pmin/pmax whenever it believes GCC is older than 6.3,
+# which clang's __GNUC__ 4.2 makes it believe; WebAssembly has no such assembly, the intrinsics path compiles.
+if [ "${SIMD:-0}" = 2 ] && ! grep -q '__EMSCRIPTEN__' $S/eigen-3.4.0/Eigen/src/Core/arch/SSE/PacketMath.h; then
+  sed -i.orig 's/^#if EIGEN_COMP_GNUC && EIGEN_COMP_GNUC < 63$/#if EIGEN_COMP_GNUC \&\& EIGEN_COMP_GNUC < 63 \&\& !defined(__EMSCRIPTEN__)/' $S/eigen-3.4.0/Eigen/src/Core/arch/SSE/PacketMath.h
+fi
 dep eigen $S/eigen-3.4.0 -DEIGEN_BUILD_DOC=OFF -DEIGEN_BUILD_PKGCONFIG=OFF
 dep glog $S/glog-0.7.1 -DWITH_GFLAGS=OFF -DWITH_GTEST=OFF -DWITH_UNWIND=none -DWITH_PKGCONFIG=OFF
 dep ceres $S/ceres-solver-2.2.0 -DMINIGLOG=OFF -DGFLAGS=OFF -DSUITESPARSE=OFF -DLAPACK=OFF -DEIGENSPARSE=ON -DUSE_CUDA=OFF \

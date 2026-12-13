@@ -252,8 +252,9 @@ export function pointColor(features: Features[], track: [number, number][]): [nu
 
 /**
  * The reconstruction a COLMAP model describes, in input order (`names`; images it does not hold are
- * unregistered): its cameras per image, tracks as (input index, keypoint index), colours by
- * `pointColor`.
+ * unregistered): a camera per image when the model has several, its one camera shared otherwise (so
+ * the files written back keep one camera, as COLMAP and GLOMAP write them), tracks as (input index,
+ * keypoint index), colours by `pointColor`.
  */
 export function fromColmapModel(model: ColmapModel, names: string[], features: Features[]): Reconstruction {
   const index = new Map(names.map((n, i) => [n, i]));
@@ -263,7 +264,9 @@ export function fromColmapModel(model: ColmapModel, names: string[], features: F
     const i = index.get(im.name);
     if (i === undefined) throw new Error(`the model has an image not in the input: ${im.name}`);
     byId.set(im.id, i);
-    images[i] = { name: im.name, registered: true, R: im.R, t: im.t, camera: model.cameras.get(im.cameraId) };
+    images[i] = model.cameras.size > 1
+      ? { name: im.name, registered: true, R: im.R, t: im.t, camera: model.cameras.get(im.cameraId) }
+      : { name: im.name, registered: true, R: im.R, t: im.t };
   }
   const points = model.points.map((p) => {
     const track = p.track.map(([id, k]) => [byId.get(id)!, k] as [number, number]);

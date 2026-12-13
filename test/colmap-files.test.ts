@@ -44,6 +44,31 @@ test("COLMAP binary files read back what was written, per-image cameras and trac
   assert.deepEqual(back.points[0].color, [Math.round((1.25 + 23.25) / 2), Math.round((2.5 + 6.5) / 2), Math.round((254 + 252) / 2)]);
 });
 
+test("a model with one camera reads back with that camera shared and writes one camera again", () => {
+  // GLOMAP's sparse/0 for a database with one shared camera: the trainer fits the lens only on a
+  // model with one camera (PERF-GS's fit_lens_strength), so a shared camera must stay one camera.
+  const f = [features(5, 0), features(4, 10)];
+  const rot = (a: number) => Float64Array.of(Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1);
+  const camera = { model: "SIMPLE_PINHOLE", width: 640, height: 480, focal: 500, cx: 320, cy: 240 } as Reconstruction["camera"];
+  const rec: Reconstruction = {
+    camera,
+    images: [
+      { name: "a.jpg", registered: true, R: rot(0.1), t: [1, 2, 3] },
+      { name: "b.jpg", registered: true, R: rot(-0.2), t: [-1, 0, 2] },
+    ],
+    points: [{ xyz: [0, 1, 5], color: [1, 2, 3], error: 0.5, track: [[0, 1], [1, 3]] }],
+  };
+  const files = toColmapBinary(rec, f);
+  const model = readColmapBinary({ cameras: files["cameras.bin"], images: files["images.bin"], points3D: files["points3D.bin"] });
+  assert.equal(model.cameras.size, 1);
+  const back = fromColmapModel(model, ["a.jpg", "b.jpg"], f);
+  assert.deepEqual(back.camera, camera);
+  assert.ok(back.images.every((im) => im.camera === undefined));
+  const again = readColmapBinary(Object.fromEntries(Object.entries(toColmapBinary(back, f)).map(([k, v]) => [k.replace(".bin", ""), v])) as never);
+  assert.equal(again.cameras.size, 1);
+  assert.ok(again.images.every((im) => im.cameraId === 1));
+});
+
 test("pointColor skips the samples COLMAP's interpolation declines", () => {
   const f = [features(2, 0)];
   f[0].colorSamples!.fill(NaN, 0, 3);

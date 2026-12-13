@@ -31,15 +31,31 @@ export async function solveBundleInWorker(m, descriptor, log, mode = 1) {
         writeBundleSolution(m, descriptor, p, r);
         return true;
     }
-    // Points only (every frame and camera held, as in retriangulation): each point is its own 3 x 3
-    // system, solved in double precision with Ceres' steps; points drifting to infinity on a
-    // degenerate track stay finite there, as in Ceres.
+    // Points only (every frame and camera held, as in retriangulation): on the GPU first; if that
+    // fails, each point as its own 3 x 3 system in double precision with Ceres' steps (bit for bit
+    // Ceres' result), before Ceres itself.
     if (bundlePointsOnly(p)) {
-        const r = solvePointsCpu(p);
+        const why = bundleGpuUnsupported(p);
+        const dev = why ? null : await gpuDevice();
+        if (dev) {
+            try {
+                const r = await solveBundleGpu(p, dev);
+                log(`${head}, points only on WebGPU: ${describe(r)}`);
+                if (r.termination !== 2 && Number.isFinite(r.finalCost)) {
+                    writeBundleSolution(m, descriptor, p, r);
+                    return true;
+                }
+            }
+            catch (e) {
+                log(`${head}: WebGPU solve failed (${e instanceof Error ? e.message : String(e)})`);
+            }
+        }
+        const q = readBundleProblem(m, descriptor);
+        const r = solvePointsCpu(q);
         log(`${head}, points only on the CPU: ${describe(r)}`);
         if (r.termination === 2 || !Number.isFinite(r.finalCost))
             return false;
-        writeBundleSolution(m, descriptor, p, r);
+        writeBundleSolution(m, descriptor, q, r);
         return true;
     }
     const why = bundleGpuUnsupported(p);

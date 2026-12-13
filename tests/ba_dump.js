@@ -19,6 +19,29 @@ export async function loadDump(url) {
   };
 }
 
+export function variant(p, v) {
+  if (v === 'B') { const f = p.frameMode.indexOf(1), k = p.obsFrame.indexOf(f), c = p.obsCamera[k]; p.cameraVariable.fill(0, p.cameraOffset[c], p.cameraOffset[c + 1]); }
+  if (v === 'C') { const f = p.frameMode.indexOf(0); p.frameFixed[f] = 0; }
+  return p;
+}
+
+/** Two GPU iterations on each variant (A as dumped, B the constant frame's camera held, C one translation coordinate held). */
+export async function variantsGpu(url, vs = ['A', 'B', 'C']) {
+  const out = window.__bav = { done: false, rows: [] };
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;
+  const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize, maxBufferSize } });
+  for (const v of vs) {
+    const p = variant(await loadDump(url), v); p.maxIterations = 2;
+    const logs = [];
+    await lib.solveBundleGpu(p, device, { log: l => logs.push(l) });
+    out.rows.push(v + ' ' + logs.filter(l => /^bundle [12]:/.test(l)).map(l => l.slice(0, 80)).join(' | '));
+  }
+  device.destroy();
+  out.done = true;
+  return out;
+}
+
 export async function solveDump(url, { cpu = true } = {}) {
   const out = window.__bad = { url, done: false, logs: [] };
   try {

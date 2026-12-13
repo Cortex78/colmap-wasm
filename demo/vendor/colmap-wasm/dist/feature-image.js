@@ -3,8 +3,75 @@
 // the keypoints scaled back, masks, and the colours the model files take.
 /** COLMAP's default SIFT max image size (`FeatureExtractionOptions::EffMaxImageSize`). */
 export const MAX_IMAGE_SIZE = 3200;
+/**
+ * Whether the image has an alpha channel: PNG colour types 4 and 6, or RGB / palette with a tRNS
+ * chunk; WebP with alpha (VP8X flag or VP8L alpha hint). JPEG never.
+ */
+export async function hasAlpha(data) {
+    const b = new Uint8Array(await data.slice(0, 1 << 16).arrayBuffer());
+    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+        const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+        const colourType = b[25];
+        if (colourType === 4 || colourType === 6)
+            return true;
+        if (colourType !== 2 && colourType !== 3)
+            return false;
+        for (let o = 8; o + 8 <= b.length;) {
+            const len = dv.getUint32(o), type = String.fromCharCode(b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+            if (type === "tRNS")
+                return len > 0;
+            if (type === "IDAT" || type === "IEND")
+                return false;
+            o += 12 + len;
+        }
+        return false;
+    }
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45) {
+        const chunk = String.fromCharCode(b[12], b[13], b[14], b[15]);
+        if (chunk === "VP8X")
+            return (b[20] & 0x10) !== 0;
+        if (chunk === "VP8L")
+            return ((b[24] >> 4) & 1) === 1;
+    }
+    return false;
+}
+/**
+ * The colour channels as stored, not multiplied by alpha, with alpha set to 255: COLMAP reads with
+ * OpenImageIO's oiio:UnassociatedAlpha and keeps RGB (Bitmap::Read), where a 2D canvas premultiplies.
+ * Through WebGL, whose upload can leave alpha unpremultiplied; rows top first.
+ */
+function straightRgba(bmp) {
+    const W = bmp.width, H = bmp.height;
+    const gl = new OffscreenCanvas(W, H).getContext("webgl2", { premultipliedAlpha: false, antialias: false });
+    if (!gl)
+        throw new Error("an image has an alpha channel, and reading its colours as COLMAP does needs WebGL 2");
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const out = new Uint8ClampedArray(W * H * 4);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, out);
+    gl.deleteFramebuffer(fb);
+    gl.deleteTexture(tex);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    for (let i = 3; i < out.length; i += 4)
+        out[i] = 255;
+    return out;
+}
 export async function pixels(data, width, height) {
-    const bmp = await createImageBitmap(data, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+    let bmp = await createImageBitmap(data, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+    if (await hasAlpha(data)) {
+        const W0 = bmp.width, H0 = bmp.height, straight = straightRgba(bmp);
+        bmp.close();
+        if ((width ?? W0) === W0 && (height ?? H0) === H0)
+            return { data: straight, W: W0, H: H0 };
+        bmp = await createImageBitmap(new ImageData(straight, W0, H0));
+    }
     const W = width ?? bmp.width, H = height ?? bmp.height;
     const ctx = new OffscreenCanvas(W, H).getContext("2d", { willReadFrequently: true });
     ctx.imageSmoothingQuality = "high";

@@ -699,6 +699,10 @@ export function bundleGpuStructure(p) {
                 if (!v)
                     pairMap.set(key, (v = []));
                 v.push(ka, kb);
+                // A point seen twice in one frame (GLOMAP's tracks allow it): the diagonal block takes
+                // both orders of the pair, as the pair kernel sums one order per entry.
+                if (fa === fb && ka !== kb)
+                    v.push(kb, ka);
             }
     }
     const npairs = pairMap.size;

@@ -108,10 +108,35 @@ export async function siftImage(data, full, alpha = "ignore") {
     return { ...img, rgb };
 }
 /**
+ * Per pixel, the distance in pixels to the nearest pixel that is not fully opaque (alpha < 255) or to
+ * the outside of the image: a two-pass chamfer transform with steps 1 and sqrt 2 (within 8 %).
+ */
+export function opaqueDistance(alpha, W, H) {
+    const d = new Float32Array(W * H), D = Math.SQRT2, big = W + H;
+    for (let i = 0; i < d.length; i++)
+        d[i] = alpha[i] === 255 ? big : 0;
+    const at = (x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : d[y * W + x]);
+    for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) {
+            const i = y * W + x;
+            if (d[i] === 0)
+                continue;
+            d[i] = Math.min(d[i], at(x - 1, y) + 1, at(x, y - 1) + 1, at(x - 1, y - 1) + D, at(x + 1, y - 1) + D);
+        }
+    for (let y = H - 1; y >= 0; y--)
+        for (let x = W - 1; x >= 0; x--) {
+            const i = y * W + x;
+            if (d[i] === 0)
+                continue;
+            d[i] = Math.min(d[i], at(x + 1, y) + 1, at(x, y + 1) + 1, at(x + 1, y + 1) + D, at(x - 1, y + 1) + D);
+        }
+    return d;
+}
+/**
  * The features of `n` keypoints found on `img` (COLMAP FeatureKeypoint rows and uint8 descriptors):
  * keypoints scaled back to the full image (ScaleKeypoints), masked (MaskFeatures: keypoints on 0
- * pixels dropped; with alpha "mask", those on pixels that are not fully opaque too), with the colour
- * under each and its bilinear samples for the model's points.
+ * pixels dropped; with alpha "mask", those whose descriptor reaches a pixel that is not fully opaque
+ * too), with the colour under each and its bilinear samples for the model's points.
  */
 export async function finishFeatures(full, img, kp, desc, n, maskData) {
     const { W, H } = full;
@@ -128,12 +153,16 @@ export async function finishFeatures(full, img, kp, desc, n, maskData) {
         }
     }
     const mask = maskData ? (await pixels(maskData, W, H)).data : null;
+    // Alpha "mask": a keypoint stays only if its descriptor's support (a square of 6 sigma on each side
+    // of it, COLMAP's 4 x 4 bins of 3 sigma) lies on fully opaque pixels, so that no descriptor sees the
+    // colour under the transparency or the silhouette against it.
+    const clear = full.alpha ? opaqueDistance(full.alpha, W, H) : null;
     const keep = [];
     for (let i = 0; i < n; i++) {
         const x = Math.trunc(kp[6 * i]), y = Math.trunc(kp[6 * i + 1]);
         if (mask && (x < 0 || y < 0 || x >= W || y >= H || mask[(y * W + x) * 4] === 0))
             continue;
-        if (full.alpha && (x < 0 || y < 0 || x >= W || y >= H || full.alpha[y * W + x] < 255))
+        if (clear && (x < 0 || y < 0 || x >= W || y >= H || clear[y * W + x] <= 6 * Math.hypot(kp[6 * i + 2], kp[6 * i + 4])))
             continue;
         keep.push(i);
     }

@@ -1,0 +1,27 @@
+bench scene: 60 cameras, 360 pairs, 227357 observations
+--- wasm64 simd threads (colmap64-simd-mt-node.mjs)
+ok   SIFT: 492 features
+ok   default: 10 of 10 cameras, 2500 points, 5.0 s
+ok   default: focal 600.0 (true 600)
+ok   default: median relative rotation error 0.008 deg
+ok   default: median camera distance error 0.003 %
+ok   300 tracks: 10 of 10 cameras, 2500 points, 2.8 s
+ok   300 tracks: focal 600.0 (true 600)
+ok   300 tracks: median relative rotation error 0.008 deg
+ok   300 tracks: median camera distance error 0.003 %
+ok   camera per image: 10 cameras, focal within 0.06 %, |k| <= 3.2e-3, rot 0.007 deg
+ok   bundle adjustment offered and declined: 5 problems (frames/points/observations 10/2500/25000, 10/2500/25000, 10/2500/25000, 10/2500/25000, 10/2500/25000), the same poses (to rounding)
+bundle adjustment, Ceres | JavaScript reference:
+  50000 residuals: initial 0.255139 | 0.255139, final 0.197 | 0.197000, iterations 3 | 4, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.197 | 0.197000, final 0.196897 | 0.196897, iterations 2 | 3, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.198322 | 0.198322, final 0.196907 | 0.196907, iterations 2 | 2, CONVERGENCE | gradient tolerance (2.149e-1)
+  50000 residuals: initial 0.196899 | 0.196899, final 0.196898 | 0.196898, iterations 2 | 3, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.196898 | 0.196898, final 0.196898 | 0.196898, iterations 1 | 2, CONVERGENCE | function tolerance
+ok   bundle adjustment: 5 problems solved in JavaScript, the costs of Ceres' reports (5 reports)
+ok   bundle adjustment in JavaScript: 10 cameras, rot 0.0077 deg (Ceres 0.0077), distance 0.0034 % (Ceres 0.0034 %), 2500 points (Ceres 2500)
+bench wasm64 simd threads: 1 thread(s), solver sparse_schur: 60/60 cameras, rot 0.008 deg, dist 0.013 %, total 208.8 s; positioning: Jacobian 54.358998 s, linear solver 103.051998 s, total 170.910000 s, iterations 101+0; geometric verification in 5.6 s; wasm memory 1794 MB
+bench wasm64 simd threads: 2 thread(s), solver sparse_schur: 60/60 cameras, rot 0.008 deg, dist 0.013 %, total 136.4 s; positioning: Jacobian 32.158002 s, linear solver 67.834001 s, total 110.848000 s, iterations 101+0; geometric verification in 2.9 s; wasm memory 1922 MB
+bench wasm64 simd threads: 4 thread(s), solver sparse_schur: 60/60 cameras, rot 0.008 deg, dist 0.013 %, total 121.1 s; positioning: Jacobian 29.646002 s, linear solver 58.668000 s, total 98.206000 s, iterations 101+0; geometric verification in 2.3 s; wasm memory 1922 MB
+bench wasm64 simd threads: 4 thread(s), solver iterative_schur: 60/60 cameras, rot 0.007 deg, dist 0.008 %, total 111.9 s; positioning: Jacobian 30.480002 s, linear solver 47.511000 s, total 87.789000 s, iterations 100+1; geometric verification in 2.3 s; wasm memory 1922 MB
+bench wasm64 simd threads: 4 thread(s), solver cgnr: 60/60 cameras, rot 0.008 deg, dist 0.009 %, total 107.0 s; positioning: Jacobian 21.304999 s, linear solver 53.009000 s, total 80.436000 s, iterations 75+0; geometric verification in 2.3 s; wasm memory 1922 MB
+all checks passed

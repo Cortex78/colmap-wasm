@@ -1,0 +1,107 @@
+bench scene: 60 cameras, 360 pairs, 227357 observations
+--- wasm64 jspi (colmap64-jspi-node.mjs)
+ok   SIFT: 492 features
+ok   default: 10 of 10 cameras, 2500 points, 7.0 s
+ok   default: focal 600.0 (true 600)
+ok   default: median relative rotation error 0.008 deg
+ok   default: median camera distance error 0.003 %
+ok   300 tracks: 10 of 10 cameras, 2500 points, 5.2 s
+ok   300 tracks: focal 600.0 (true 600)
+ok   300 tracks: median relative rotation error 0.008 deg
+ok   300 tracks: median camera distance error 0.003 %
+ok   camera per image: 10 cameras, focal within 0.06 %, |k| <= 3.2e-3, rot 0.007 deg
+ok   bundle adjustment offered and declined: 5 problems (frames/points/observations 10/2500/25000, 10/2500/25000, 10/2500/25000, 10/2500/25000, 10/2500/25000), the same poses
+bundle adjustment, Ceres | JavaScript reference:
+  50000 residuals: initial 0.255139 | 0.255139, final 0.197 | 0.197000, iterations 3 | 4, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.197 | 0.197000, final 0.196897 | 0.196897, iterations 2 | 3, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.198322 | 0.198322, final 0.196907 | 0.196907, iterations 2 | 2, CONVERGENCE | gradient tolerance (2.149e-1)
+  50000 residuals: initial 0.196899 | 0.196899, final 0.196898 | 0.196898, iterations 2 | 3, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.196898 | 0.196898, final 0.196898 | 0.196898, iterations 1 | 2, CONVERGENCE | function tolerance
+ok   bundle adjustment: 5 problems solved in JavaScript, the costs of Ceres' reports (5 reports)
+ok   bundle adjustment in JavaScript: 10 cameras, rot 0.0077 deg (Ceres 0.0077), distance 0.0034 % (Ceres 0.0034 %), 2500 points (Ceres 2500)
+ok   small scene: problem offered to the external solver (10 centres, 2500 points, 25000 observations)
+ok   small scene: declined, the same poses as Ceres alone
+ok   small scene: two-view estimation in a second instance (2 calls, 90 pairs), the same poses and 2500 points
+ok   small scene: initial cost 308529.8675303199 in JavaScript, 308529.9 in Ceres (relative difference 1.05e-7, at the report's precision)
+small scene: iterations, Ceres | reference
+  0: Ceres cost 3.085299e+05 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+  1: Ceres cost 7.690108e+04 ratio 1.50e+00 radius 3.00e+04 ls 1 | reference 7.690108e+4 ratio 1.50e+0 radius 3.00e+4 step 1
+  2: Ceres cost 1.612435e+04 ratio 1.58e+00 radius 9.00e+04 ls 1 | reference 1.612435e+4 ratio 1.58e+0 radius 9.00e+4 step 1
+  3: Ceres cost 1.580747e+03 ratio 1.79e+00 radius 2.70e+05 ls 1 | reference 1.580747e+3 ratio 1.79e+0 radius 2.70e+5 step 1
+  4: Ceres cost 2.394661e+02 ratio 1.59e+00 radius 8.10e+05 ls 1 | reference 2.394661e+2 ratio 1.59e+0 radius 8.10e+5 step 0.6
+  5: Ceres cost 1.972108e+02 ratio 2.43e-01 radius 7.13e+05 ls 1 | reference 1.972108e+2 ratio 2.43e-1 radius 7.13e+5 step 0.214
+  6: Ceres cost 1.555489e+02 ratio 2.76e-01 radius 6.55e+05 ls 1 | reference 1.555489e+2 ratio 2.76e-1 radius 6.55e+5 step 0.254
+  7: Ceres cost 1.135840e+02 ratio 3.30e-01 radius 6.30e+05 ls 1 | reference 1.135840e+2 ratio 3.30e-1 radius 6.30e+5 step 0.319
+  8: Ceres cost 7.148122e+01 ratio 4.15e-01 radius 6.27e+05 ls 1 | reference 7.148122e+1 ratio 4.15e-1 radius 6.27e+5 step 0.438
+  9: Ceres cost 4.234333e+01 ratio 4.16e-01 radius 6.24e+05 ls 1 | reference 4.234333e+1 ratio 4.16e-1 radius 6.24e+5 step 1
+  10: Ceres cost 9.732603e-02 ratio 9.98e-01 radius 1.87e+06 ls 1 | reference 9.732603e-2 ratio 9.98e-1 radius 1.87e+6 step 1
+  11: Ceres cost 8.726633e-03 ratio 1.00e+00 radius 5.61e+06 ls 1 | reference 8.726633e-3 ratio 1.00e+0 radius 5.61e+6 step 1
+  12: Ceres cost 8.707151e-03 ratio 1.00e+00 radius 1.68e+07 ls 1 | reference 8.707151e-3 ratio 1.00e+0 radius 1.68e+7 step 1
+  0: Ceres cost 3.254789e+03 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+  1: Ceres cost 1.965251e+03 ratio 1.00e+00 radius 3.00e+04 ls 1 | reference -
+  2: Ceres cost 1.940450e+03 ratio 1.00e+00 radius 9.00e+04 ls 1 | reference -
+  0: Ceres cost 1.940450e+03 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+  1: Ceres cost 1.938431e+03 ratio 1.00e+00 radius 3.00e+04 ls 1 | reference -
+  0: Ceres cost 1.966578e+03 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+  1: Ceres cost 1.938616e+03 ratio 1.00e+00 radius 3.00e+04 ls 0 | reference -
+  0: Ceres cost 1.938458e+03 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+  1: Ceres cost 1.938432e+03 ratio 1.17e+00 radius 3.00e+04 ls 1 | reference -
+  0: Ceres cost 1.938432e+03 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+ok   small scene: CPU reference solver: 10 cameras, rot 0.0077 deg (Ceres 0.0077), dist 0.0034 % (Ceres 0.0034 %)
+info small scene: positioning cost 308529.8675303199 -> 0.008707150580052486 in 13 iterations (CONVERGENCE (function tolerance)); Ceres 308529.9 -> 0.008707151; mapper 12.4 s against 6.4 s
+ok   bench scene: problem offered to the external solver (60 centres, 39986 points, 223585 observations)
+ok   bench scene: declined, the same poses as Ceres alone
+ok   bench scene: two-view estimation in a second instance (2 calls, 718 pairs), the same poses and 39986 points
+ok   bench scene: initial cost 2925088.0788610186 in JavaScript, 2925088 in Ceres (relative difference 2.70e-8, at the report's precision)
+bench scene: iterations, Ceres | reference
+  0: Ceres cost 2.925088e+06 ratio 0.00e+00 radius 1.00e+04 ls 0 | reference -
+  1: Ceres cost 7.196694e+05 ratio 1.51e+00 radius 3.00e+04 ls 1 | reference 7.196694e+5 ratio 1.51e+0 radius 3.00e+4 step 1
+  2: Ceres cost 1.782619e+05 ratio 1.50e+00 radius 9.00e+04 ls 1 | reference 1.782619e+5 ratio 1.50e+0 radius 9.00e+4 step 1
+  3: Ceres cost 4.423031e+04 ratio 1.49e+00 radius 2.70e+05 ls 1 | reference 4.423031e+4 ratio 1.49e+0 radius 2.70e+5 step 1
+  4: Ceres cost 9.144670e+03 ratio 1.55e+00 radius 8.10e+05 ls 1 | reference 9.144670e+3 ratio 1.55e+0 radius 8.10e+5 step 1
+  5: Ceres cost 7.695107e+02 ratio 1.64e+00 radius 2.43e+06 ls 1 | reference 7.695107e+2 ratio 1.64e+0 radius 2.43e+6 step 1
+  6: Ceres cost 7.149931e+01 ratio 1.01e+00 radius 7.29e+06 ls 1 | reference 7.149931e+1 ratio 1.01e+0 radius 7.29e+6 step 1
+  7: Ceres cost 6.097898e+01 ratio 1.67e-01 radius 5.63e+06 ls 1 | reference 6.097898e+1 ratio 1.67e-1 radius 5.63e+6 step 0.347
+  8: Ceres cost 5.166059e+01 ratio 1.62e-01 radius 4.30e+06 ls 1 | reference 5.166059e+1 ratio 1.62e-1 radius 4.30e+6 step 0.333
+  9: Ceres cost 3.935452e+01 ratio 2.46e-01 radius 3.80e+06 ls 1 | reference 3.935452e+1 ratio 2.46e-1 radius 3.80e+6 step 0.355
+  10: Ceres cost 3.005977e+01 ratio 2.42e-01 radius 3.34e+06 ls 1 | reference 3.005977e+1 ratio 2.42e-1 radius 3.34e+6 step 0.352
+  11: Ceres cost 2.266116e+01 ratio 2.51e-01 radius 2.98e+06 ls 1 | reference 2.266116e+1 ratio 2.51e-1 radius 2.98e+6 step 0.355
+  12: Ceres cost 1.696990e+01 ratio 2.56e-01 radius 2.67e+06 ls 1 | reference 1.696990e+1 ratio 2.56e-1 radius 2.67e+6 step 0.357
+  13: Ceres cost 1.264295e+01 ratio 2.60e-01 radius 2.40e+06 ls 1 | reference 1.264295e+1 ratio 2.60e-1 radius 2.40e+6 step 0.359
+  14: Ceres cost 9.383419e+00 ratio 2.63e-01 radius 2.17e+06 ls 1 | reference 9.383419e+0 ratio 2.63e-1 radius 2.17e+6 step 0.361
+  15: Ceres cost 6.945877e+00 ratio 2.65e-01 radius 1.97e+06 ls 1 | reference 6.945877e+0 ratio 2.65e-1 radius 1.97e+6 step 0.362
+  16: Ceres cost 5.131228e+00 ratio 2.67e-01 radius 1.79e+06 ls 1 | reference 5.131228e+0 ratio 2.67e-1 radius 1.79e+6 step 0.363
+  17: Ceres cost 3.787463e+00 ratio 2.69e-01 radius 1.63e+06 ls 1 | reference 3.787463e+0 ratio 2.69e-1 radius 1.63e+6 step 0.364
+  18: Ceres cost 2.796495e+00 ratio 2.70e-01 radius 1.48e+06 ls 1 | reference 2.796495e+0 ratio 2.70e-1 radius 1.48e+6 step 0.364
+  19: Ceres cost 2.067194e+00 ratio 2.72e-01 radius 1.36e+06 ls 1 | reference 2.067194e+0 ratio 2.72e-1 radius 1.36e+6 step 0.365
+  20: Ceres cost 1.526239e+00 ratio 2.76e-01 radius 1.24e+06 ls 1 | reference 1.526239e+0 ratio 2.76e-1 radius 1.24e+6 step 0.368
+  21: Ceres cost 1.131444e+00 ratio 2.78e-01 radius 1.14e+06 ls 1 | reference 1.131444e+0 ratio 2.78e-1 radius 1.14e+6 step 0.37
+  22: Ceres cost 8.445117e-01 ratio 2.80e-01 radius 1.05e+06 ls 1 | reference 8.445117e-1 ratio 2.80e-1 radius 1.05e+6 step 0.371
+  23: Ceres cost 6.363419e-01 ratio 2.81e-01 radius 9.73e+05 ls 1 | reference 6.363419e-1 ratio 2.81e-1 radius 9.73e+5 step 0.371
+  24: Ceres cost 4.854395e-01 ratio 2.82e-01 radius 8.98e+05 ls 1 | reference 4.854395e-1 ratio 2.82e-1 radius 8.98e+5 step 0.372
+  25: Ceres cost 3.760727e-01 ratio 2.83e-01 radius 8.30e+05 ls 1 | reference 3.760727e-1 ratio 2.83e-1 radius 8.30e+5 step 0.373
+  26: Ceres cost 2.967777e-01 ratio 2.84e-01 radius 7.69e+05 ls 1 | reference 2.967777e-1 ratio 2.84e-1 radius 7.69e+5 step 0.374
+  27: Ceres cost 2.392233e-01 ratio 2.86e-01 radius 7.13e+05 ls 1 | reference 2.392233e-1 ratio 2.86e-1 radius 7.13e+5 step 0.376
+  28: Ceres cost 1.973681e-01 ratio 2.87e-01 radius 6.61e+05 ls 1 | reference 1.973681e-1 ratio 2.87e-1 radius 6.61e+5 step 0.377
+  29: Ceres cost 1.668394e-01 ratio 2.89e-01 radius 6.15e+05 ls 1 | reference 1.668394e-1 ratio 2.89e-1 radius 6.15e+5 step 0.379
+  30: Ceres cost 1.444779e-01 ratio 2.91e-01 radius 5.73e+05 ls 1 | reference 1.444779e-1 ratio 2.91e-1 radius 5.73e+5 step 0.381
+  31: Ceres cost 1.280078e-01 ratio 2.93e-01 radius 5.35e+05 ls 1 | reference 1.280078e-1 ratio 2.93e-1 radius 5.35e+5 step 0.383
+  32: Ceres cost 1.157774e-01 ratio 2.95e-01 radius 5.00e+05 ls 1 | reference 1.157774e-1 ratio 2.95e-1 radius 5.00e+5 step 0.386
+  33: Ceres cost 1.067226e-01 ratio 2.95e-01 radius 4.68e+05 ls 1 | reference 1.067226e-1 ratio 2.95e-1 radius 4.68e+5 step 0.387
+  34: Ceres cost 9.997048e-02 ratio 2.99e-01 radius 4.39e+05 ls 1 | reference 9.997048e-2 ratio 2.99e-1 radius 4.39e+5 step 0.391
+  35: Ceres cost 9.504356e-02 ratio 2.97e-01 radius 4.12e+05 ls 1 | reference 9.504356e-2 ratio 2.97e-1 radius 4.12e+5 step 0.392
+  36: Ceres cost 9.141727e-02 ratio 2.95e-01 radius 3.85e+05 ls 1 | reference 9.141727e-2 ratio 2.95e-1 radius 3.85e+5 step 0.393
+  37: Ceres cost 8.870886e-02 ratio 2.94e-01 radius 3.60e+05 ls 1 | reference 8.870886e-2 ratio 2.94e-1 radius 3.60e+5 step 0.395
+  38: Ceres cost 8.665408e-02 ratio 2.94e-01 radius 3.36e+05 ls 1 | reference 8.665408e-2 ratio 2.94e-1 radius 3.36e+5 step 0.399
+  39: Ceres cost 8.506944e-02 ratio 2.95e-01 radius 3.14e+05 ls 1 | reference 8.506944e-2 ratio 2.95e-1 radius 3.14e+5 step 0.404
+ok   bench scene: CPU reference solver: 60 cameras, rot 0.0083 deg (Ceres 0.0083), dist 0.0130 % (Ceres 0.0130 %)
+info bench scene: positioning cost 2925088.0788610186 -> 0.0627151173038243 in 100 iterations (NO_CONVERGENCE (maximum iterations)); Ceres 2925088 -> 0.06271512; mapper 167.7 s against 116.8 s
+bench wasm64 jspi: 1 thread(s), solver sparse_schur: 60/60 cameras, rot 0.008 deg, dist 0.013 %, total 117.1 s; positioning: Jacobian 28.377002 s, linear solver 43.088001 s, total 83.849000 s, iterations 101+0; geometric verification in 8.5 s; wasm memory 697 MB
+bench wasm64 jspi: 1 thread(s), solver iterative_schur: 60/60 cameras, rot 0.007 deg, dist 0.008 %, total 112.9 s; positioning: Jacobian 29.310999 s, linear solver 36.931001 s, total 78.663000 s, iterations 100+1; geometric verification in 8.5 s; wasm memory 697 MB
+bench wasm64 jspi: 1 thread(s), solver cgnr: 60/60 cameras, rot 0.008 deg, dist 0.009 %, total 118.2 s; positioning: Jacobian 20.221999 s, linear solver 51.571000 s, total 79.058000 s, iterations 73+0; geometric verification in 8.5 s; wasm memory 697 MB
+--- glomap64-jspi (glomap64-jspi-node.mjs)
+ok   verification only: database of 2547712 bytes
+ok   glomap mapper: 10 of 10 registered, 10 cameras, 2500 points, rotation median 0.008 deg, distance 0.022 %, 8.0 s
+ok   relative poses through gl_relpose (35 pairs): the same points, poses within 0.00e+0 deg and 1.02e-15
+ok   positioning (11 it CONVERGENCE (function tolerance)) and 5 bundle adjustments outside Ceres: largest difference 1.21e-6 deg, centre 7.99e-8
+all checks passed

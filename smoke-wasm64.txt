@@ -1,0 +1,27 @@
+bench scene: 60 cameras, 360 pairs, 227357 observations
+--- wasm64 (colmap64-node.mjs)
+ok   SIFT: 492 features
+ok   default: 10 of 10 cameras, 2500 points, 8.1 s
+ok   default: focal 600.0 (true 600)
+ok   default: median relative rotation error 0.008 deg
+ok   default: median camera distance error 0.003 %
+ok   300 tracks: 10 of 10 cameras, 2500 points, 4.7 s
+ok   300 tracks: focal 600.0 (true 600)
+ok   300 tracks: median relative rotation error 0.008 deg
+ok   300 tracks: median camera distance error 0.003 %
+ok   camera per image: 10 cameras, focal within 0.06 %, |k| <= 3.2e-3, rot 0.007 deg
+ok   bundle adjustment offered and declined: 5 problems (frames/points/observations 10/2500/25000, 10/2500/25000, 10/2500/25000, 10/2500/25000, 10/2500/25000), the same poses
+bundle adjustment, Ceres | JavaScript reference:
+  50000 residuals: initial 0.255139 | 0.255139, final 0.197 | 0.197000, iterations 3 | 4, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.197 | 0.197000, final 0.196897 | 0.196897, iterations 2 | 3, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.198322 | 0.198322, final 0.196907 | 0.196907, iterations 2 | 2, CONVERGENCE | gradient tolerance (2.149e-1)
+  50000 residuals: initial 0.196899 | 0.196899, final 0.196898 | 0.196898, iterations 2 | 3, CONVERGENCE | function tolerance
+  50000 residuals: initial 0.196898 | 0.196898, final 0.196898 | 0.196898, iterations 1 | 2, CONVERGENCE | function tolerance
+ok   bundle adjustment: 5 problems solved in JavaScript, the costs of Ceres' reports (5 reports)
+ok   bundle adjustment in JavaScript: 10 cameras, rot 0.0077 deg (Ceres 0.0077), distance 0.0034 % (Ceres 0.0034 %), 2500 points (Ceres 2500)
+bench wasm64: 1 thread(s), solver sparse_schur: 60/60 cameras, rot 0.008 deg, dist 0.013 %, total 223.0 s; positioning: Jacobian 61.084000 s, linear solver 103.649001 s, total 183.615000 s, iterations 101+0; geometric verification in 6.9 s; wasm memory 697 MB
+bench wasm64: 1 thread(s), solver iterative_schur: 60/60 cameras, rot 0.007 deg, dist 0.008 %, total 201.1 s; positioning: Jacobian 62.333000 s, linear solver 77.997000 s, total 159.381000 s, iterations 100+1; geometric verification in 6.9 s; wasm memory 697 MB
+bench wasm64: 1 thread(s), solver cgnr: 60/60 cameras, rot 0.008 deg, dist 0.009 %, total 171.8 s; positioning: Jacobian 43.059999 s, linear solver 64.837999 s, total 119.849000 s, iterations 73+0; geometric verification in 6.9 s; wasm memory 697 MB
+ok   malloc of 5 GiB at 126640376
+ok   memory 5.1 GiB
+all checks passed

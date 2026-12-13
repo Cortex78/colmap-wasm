@@ -1,0 +1,34 @@
+Built from 0b035e1d5497ca05e69764c6662aa5ff1e7522ab by https://github.com/Cortex78/colmap-wasm/actions/runs/49109089019
+total 66012
+drwxr-xr-x 2 runner runner    4096 Dec 13 12:42 .
+drwx------ 4 runner runner    4096 Dec 13 12:42 ..
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap-jspi.d.mts
+-rw-r--r-- 1 runner runner   22697 Dec 13 12:42 colmap-jspi.mjs
+-rw-r--r-- 1 runner runner 6197383 Dec 13 12:42 colmap-jspi.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap-simd-mt.d.mts
+-rw-r--r-- 1 runner runner   59312 Dec 13 12:42 colmap-simd-mt.mjs
+-rw-r--r-- 1 runner runner 7052898 Dec 13 12:42 colmap-simd-mt.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap-simd.d.mts
+-rw-r--r-- 1 runner runner   42792 Dec 13 12:42 colmap-simd.mjs
+-rw-r--r-- 1 runner runner 7125879 Dec 13 12:42 colmap-simd.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap-sse.d.mts
+-rw-r--r-- 1 runner runner   42599 Dec 13 12:42 colmap-sse.mjs
+-rw-r--r-- 1 runner runner 7421695 Dec 13 12:42 colmap-sse.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap.d.mts
+-rw-r--r-- 1 runner runner   42782 Dec 13 12:42 colmap.mjs
+-rw-r--r-- 1 runner runner 7059686 Dec 13 12:42 colmap.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap64-jspi.d.mts
+-rw-r--r-- 1 runner runner   24492 Dec 13 12:42 colmap64-jspi.mjs
+-rw-r--r-- 1 runner runner 6420433 Dec 13 12:42 colmap64-jspi.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap64-simd-mt.d.mts
+-rw-r--r-- 1 runner runner   80474 Dec 13 12:42 colmap64-simd-mt.mjs
+-rw-r--r-- 1 runner runner 7416691 Dec 13 12:42 colmap64-simd-mt.wasm
+-rw-r--r-- 1 runner runner    2674 Dec 13 12:42 colmap64.d.mts
+-rw-r--r-- 1 runner runner   60195 Dec 13 12:42 colmap64.mjs
+-rw-r--r-- 1 runner runner 7317529 Dec 13 12:42 colmap64.wasm
+-rw-r--r-- 1 runner runner    1856 Dec 13 12:42 glomap-jspi.d.mts
+-rw-r--r-- 1 runner runner   75193 Dec 13 12:42 glomap-jspi.mjs
+-rw-r--r-- 1 runner runner 5392912 Dec 13 12:42 glomap-jspi.wasm
+-rw-r--r-- 1 runner runner    1856 Dec 13 12:42 glomap64-jspi.d.mts
+-rw-r--r-- 1 runner runner   76513 Dec 13 12:42 glomap64-jspi.mjs
+-rw-r--r-- 1 runner runner 5580317 Dec 13 12:42 glomap64-jspi.wasm

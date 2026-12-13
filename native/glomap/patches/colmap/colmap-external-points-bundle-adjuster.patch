@@ -1,0 +1,234 @@
+diff --git a/src/colmap/estimators/bundle_adjustment.cc b/src/colmap/estimators/bundle_adjustment.cc
+index b6f2e5f..e181c6c 100644
+--- a/src/colmap/estimators/bundle_adjustment.cc
++++ b/src/colmap/estimators/bundle_adjustment.cc
+@@ -1142,10 +1142,168 @@ class PosePriorBundleAdjuster : public BundleAdjuster {
+ 
+ }  // namespace
+ 
++std::function<bool(ExternalBundleAdjustmentProblem&)>&
++ExternalPointsBundleAdjustmentSolver() {
++  static std::function<bool(ExternalBundleAdjustmentProblem&)> solver;
++  return solver;
++}
++
++namespace {
++
++// DefaultBundleAdjuster's problem when it refines points only, handed to
++// ExternalPointsBundleAdjustmentSolver(); Ceres solves it if that declines.
++class ExternalPointsBundleAdjuster : public BundleAdjuster {
++ public:
++  ExternalPointsBundleAdjuster(BundleAdjustmentOptions options,
++                               BundleAdjustmentConfig config,
++                               Reconstruction& reconstruction)
++      : BundleAdjuster(std::move(options), std::move(config)),
++        reconstruction_(reconstruction) {}
++
++  ceres::Solver::Summary Solve() override {
++    ceres::Solver::Summary summary;
++    if (SolveExternally(&summary)) return summary;
++    DefaultBundleAdjuster ceres_adjuster(options_, config_, reconstruction_);
++    summary = ceres_adjuster.Solve();
++    return summary;
++  }
++
++  std::shared_ptr<ceres::Problem>& Problem() override { return problem_; }
++
++ private:
++  bool SolveExternally(ceres::Solver::Summary* summary) {
++    ExternalBundleAdjustmentProblem p;
++    std::unordered_map<camera_t, uint32_t> camera_index;
++    std::unordered_map<point3D_t, uint32_t> point_index;
++    std::unordered_map<point3D_t, size_t> num_observations;
++    std::vector<point3D_t> point_list;
++    p.camera_offset.push_back(0);
++    // The residuals AddImageToProblem adds, in its order: images, then their points.
++    for (const image_t image_id : config_.Images()) {
++      const Image& image = reconstruction_.Image(image_id);
++      const Camera& camera = *image.CameraPtr();
++      const Rigid3d cam_from_world = image.CamFromWorld();
++      const uint32_t f = static_cast<uint32_t>(p.frame_mode.size());
++      p.frames.insert(p.frames.end(),
++                      cam_from_world.rotation.coeffs().data(),
++                      cam_from_world.rotation.coeffs().data() + 4);
++      p.frames.insert(p.frames.end(),
++                      cam_from_world.translation.data(),
++                      cam_from_world.translation.data() + 3);
++      p.frame_mode.push_back(1);
++      p.frame_fixed_translation.push_back(-1);
++      auto [cit, new_camera] = camera_index.emplace(
++          image.CameraId(), static_cast<uint32_t>(p.camera_model.size()));
++      if (new_camera) {
++        p.camera_model.push_back(static_cast<int>(camera.model_id));
++        p.camera_params.insert(
++            p.camera_params.end(), camera.params.begin(), camera.params.end());
++        p.camera_variable.insert(
++            p.camera_variable.end(), camera.params.size(), 0);
++        p.camera_offset.push_back(static_cast<int>(p.camera_params.size()));
++      }
++      for (const Point2D& point2D : image.Points2D()) {
++        if (!point2D.HasPoint3D() ||
++            config_.IsIgnoredPoint(point2D.point3D_id)) {
++          continue;
++        }
++        auto [pit, new_point] = point_index.emplace(
++            point2D.point3D_id, static_cast<uint32_t>(point_list.size()));
++        if (new_point) {
++          point_list.push_back(point2D.point3D_id);
++          const Point3D& point3D = reconstruction_.Point3D(point2D.point3D_id);
++          p.points.insert(
++              p.points.end(), point3D.xyz.data(), point3D.xyz.data() + 3);
++        }
++        num_observations[point2D.point3D_id] += 1;
++        p.obs_frame.push_back(f);
++        p.obs_camera.push_back(cit->second);
++        p.obs_point.push_back(pit->second);
++        p.obs_xy.push_back(point2D.xy(0));
++        p.obs_xy.push_back(point2D.xy(1));
++      }
++    }
++    if (p.obs_point.empty()) return false;
++    // ParameterizePoints: points with observations outside the problem, and the
++    // configuration's constant points, are held.
++    p.point_constant.resize(point_list.size(), 0);
++    for (size_t k = 0; k < point_list.size(); ++k) {
++      const Point3D& point3D = reconstruction_.Point3D(point_list[k]);
++      if (point3D.track.Length() > num_observations.at(point_list[k]) ||
++          config_.HasConstantPoint(point_list[k])) {
++        p.point_constant[k] = 1;
++      }
++    }
++    switch (options_.loss_function_type) {
++      case BundleAdjustmentOptions::LossFunctionType::TRIVIAL:
++        p.loss_type = 0;
++        break;
++      case BundleAdjustmentOptions::LossFunctionType::SOFT_L1:
++        p.loss_type = 1;
++        break;
++      case BundleAdjustmentOptions::LossFunctionType::CAUCHY:
++        p.loss_type = 2;
++        break;
++    }
++    p.loss_scale = options_.loss_function_scale;
++    const ceres::Solver::Options& so = options_.solver_options;
++    if (so.minimizer_type != ceres::TRUST_REGION ||
++        so.trust_region_strategy_type != ceres::LEVENBERG_MARQUARDT ||
++        so.use_nonmonotonic_steps || so.use_inner_iterations) {
++      return false;
++    }
++    p.max_num_iterations = so.max_num_iterations;
++    p.function_tolerance = so.function_tolerance;
++    p.gradient_tolerance = so.gradient_tolerance;
++    p.parameter_tolerance = so.parameter_tolerance;
++    p.max_num_consecutive_invalid_steps = so.max_num_consecutive_invalid_steps;
++    p.initial_trust_region_radius = so.initial_trust_region_radius;
++    p.max_trust_region_radius = so.max_trust_region_radius;
++    p.min_trust_region_radius = so.min_trust_region_radius;
++    p.min_relative_decrease = so.min_relative_decrease;
++    p.min_lm_diagonal = so.min_lm_diagonal;
++    p.max_lm_diagonal = so.max_lm_diagonal;
++    p.jacobi_scaling = so.jacobi_scaling;
++    if (!ExternalPointsBundleAdjustmentSolver()(p)) return false;
++    for (size_t k = 0; k < point_list.size(); ++k) {
++      if (p.point_constant[k]) continue;
++      Point3D& point3D = reconstruction_.Point3D(point_list[k]);
++      std::copy_n(p.points.data() + 3 * k, 3, point3D.xyz.data());
++    }
++    summary->termination_type =
++        p.termination == 0   ? ceres::CONVERGENCE
++        : p.termination == 1 ? ceres::NO_CONVERGENCE
++                             : ceres::FAILURE;
++    summary->initial_cost = p.initial_cost;
++    summary->final_cost = p.final_cost;
++    summary->num_residuals = static_cast<int>(2 * p.obs_point.size());
++    if (options_.print_summary || VLOG_IS_ON(1)) {
++      LOG(INFO) << "External bundle adjustment report (points only): "
++                << p.iterations << " iterations, cost " << p.initial_cost
++                << " -> " << p.final_cost;
++    }
++    return true;
++  }
++
++  Reconstruction& reconstruction_;
++  std::shared_ptr<ceres::Problem> problem_;
++};
++
++}  // namespace
++
+ std::unique_ptr<BundleAdjuster> CreateDefaultBundleAdjuster(
+     BundleAdjustmentOptions options,
+     BundleAdjustmentConfig config,
+     Reconstruction& reconstruction) {
++  if (ExternalPointsBundleAdjustmentSolver() &&
++      !options.refine_rig_from_world && !options.refine_sensor_from_rig &&
++      !options.refine_focal_length && !options.refine_principal_point &&
++      !options.refine_extra_params &&
++      config.FixedGauge() == BundleAdjustmentGauge::UNSPECIFIED &&
++      config.VariablePoints().empty() && config.ConstantPoints().empty()) {
++    return std::make_unique<ExternalPointsBundleAdjuster>(
++        std::move(options), std::move(config), reconstruction);
++  }
+   return std::make_unique<DefaultBundleAdjuster>(
+       std::move(options), std::move(config), reconstruction);
+ }
+diff --git a/src/colmap/estimators/bundle_adjustment.h b/src/colmap/estimators/bundle_adjustment.h
+index 69aedb0..0ec9528 100644
+--- a/src/colmap/estimators/bundle_adjustment.h
++++ b/src/colmap/estimators/bundle_adjustment.h
+@@ -29,6 +29,8 @@
+ 
+ #pragma once
+ 
++#include <functional>
++
+ #include "colmap/optim/ransac.h"
+ #include "colmap/scene/reconstruction.h"
+ #include "colmap/util/eigen_alignment.h"
+@@ -231,6 +233,47 @@ std::unique_ptr<BundleAdjuster> CreateDefaultBundleAdjuster(
+     BundleAdjustmentConfig config,
+     Reconstruction& reconstruction);
+ 
++// A points-only bundle adjustment (every pose and camera held) as flat arrays,
++// for a solver outside Ceres; the same form as glomap::BundleAdjustmentProblem
++// (one constant frame per image).
++struct ExternalBundleAdjustmentProblem {
++  std::vector<double> frames;                // 7 per frame: qx, qy, qz, qw, tx, ty, tz
++  std::vector<int> frame_mode;               // 1 (constant) for every frame
++  std::vector<int> frame_fixed_translation;  // -1
++  std::vector<int> camera_model;
++  std::vector<int> camera_offset;
++  std::vector<double> camera_params;
++  std::vector<uint8_t> camera_variable;      // 0
++  std::vector<double> points;
++  std::vector<uint8_t> point_constant;
++  std::vector<uint32_t> obs_frame, obs_camera, obs_point;
++  std::vector<double> obs_xy;
++  int loss_type = 0;  // 0 trivial, 1 soft L1, 2 Cauchy
++  double loss_scale = 1.0;
++  int max_num_iterations = 100;
++  double function_tolerance = 0.0;
++  double gradient_tolerance = 0.0;
++  double parameter_tolerance = 0.0;
++  int max_num_consecutive_invalid_steps = 5;
++  double initial_trust_region_radius = 1e4;
++  double max_trust_region_radius = 1e16;
++  double min_trust_region_radius = 1e-32;
++  double min_relative_decrease = 1e-3;
++  double min_lm_diagonal = 1e-6;
++  double max_lm_diagonal = 1e32;
++  bool jacobi_scaling = true;
++  int termination = 2;  // filled: 0 convergence, 1 no convergence, 2 failure
++  double initial_cost = 0.0;
++  double final_cost = 0.0;
++  int iterations = 0;
++};
++
++// Solver that CreateDefaultBundleAdjuster's adjusters hand points-only
++// problems to when set (WebAssembly builds; GLOMAP's retriangulation builds its
++// options inside). Returning false declines: Ceres then solves the problem.
++std::function<bool(ExternalBundleAdjustmentProblem&)>&
++ExternalPointsBundleAdjustmentSolver();
++
+ std::unique_ptr<BundleAdjuster> CreatePosePriorBundleAdjuster(
+     BundleAdjustmentOptions options,
+     PosePriorBundleAdjustmentOptions prior_options,

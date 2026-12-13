@@ -4,6 +4,7 @@
 #include "mapper.h"
 
 #include "glomap/estimators/bundle_adjustment.h"
+#include <colmap/estimators/bundle_adjustment.h>
 #include "glomap/estimators/global_positioning.h"
 #include "glomap/estimators/relpose_estimation.h"
 
@@ -127,7 +128,10 @@ EM_ASYNC_JS(int, gl_ba_js, (double* desc), {
   return (await solver(Number(desc))) ? 1 : 0;
 });
 
-bool AdjustExternally(glomap::BundleAdjustmentProblem& p) {
+// GLOMAP's problems and COLMAP's points-only ones share the fields read here. `partial`: -2 if a
+// partial solution (termination 3) is taken, else -1.
+template <typename Problem>
+bool AdjustThroughSolver(Problem& p, double partial) {
   const auto addr = [](const void* ptr) { return static_cast<double>(reinterpret_cast<uintptr_t>(ptr)); };
   const auto num = [](size_t n) { return static_cast<double>(n); };
   double desc[kBundleAdjustmentDescriptor] = {
@@ -141,13 +145,21 @@ bool AdjustExternally(glomap::BundleAdjustmentProblem& p) {
       addr(p.camera_model.data()), addr(p.camera_offset.data()), addr(p.camera_params.data()),
       addr(p.camera_variable.data()), addr(p.points.data()), addr(p.point_constant.data()),
       addr(p.obs_frame.data()), addr(p.obs_camera.data()), addr(p.obs_point.data()), addr(p.obs_xy.data()),
-      -2, 0, 0, 0};  // -2: a partial solution (termination 3) is taken
+      partial, 0, 0, 0};
   if (gl_ba_js(desc) != 1) return false;
   p.termination = static_cast<int>(desc[32]);
   p.initial_cost = desc[33];
   p.final_cost = desc[34];
   p.iterations = static_cast<int>(desc[35]);
   return true;
+}
+
+bool AdjustExternally(glomap::BundleAdjustmentProblem& p) { return AdjustThroughSolver(p, -2); }
+
+// COLMAP's points-only adjustments of GLOMAP's retriangulation (patch colmap-external-points-
+// bundle-adjuster): no partial solutions, a declined or failed one goes to Ceres.
+bool AdjustPointsExternally(colmap::ExternalBundleAdjustmentProblem& p) {
+  return AdjustThroughSolver(p, -1) && p.termination != 2;
 }
 
 EM_ASYNC_JS(int, gl_relpose_js, (const double* desc), {
@@ -235,6 +247,9 @@ EMSCRIPTEN_KEEPALIVE int gl_run(const uint8_t* db, int size) {
     if (g_options[kRelposeWorkers] > 0) options.opt_relpose.external_estimator = EstimateRelativePosesExternally;
     if (g_options[kPositioningExternal] > 0) options.opt_gp.external_solver = PositionExternally;
     if (g_options[kBundleAdjustmentExternal] > 0) options.opt_ba.external_solver = AdjustExternally;
+    colmap::ExternalPointsBundleAdjustmentSolver() =
+        g_options[kBundleAdjustmentExternal] > 0 ? std::function<bool(colmap::ExternalBundleAdjustmentProblem&)>(AdjustPointsExternally)
+                                                 : nullptr;
 #endif
     const int registered = glomap_web::RunGlomapMapper("/database.db", "/sparse", options);
     if (registered < 0) throw std::runtime_error("the database has no image pairs");

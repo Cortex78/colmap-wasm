@@ -20,7 +20,7 @@ function lookAt(C) {
  * A ring of frames around a cube of points; cameras: 'shared' (one SIMPLE_RADIAL, f and k free) or 'per-image'
  * (one each, f and k free). Each point seen by `visible` frames. Gauge: frame 0 constant, frame 1's x held.
  */
-export function synthetic({ frames: nf = 40, points: np = 4000, visible = 6, cameras = 'shared', mode = 0, seed = 5, noise = 0.5, loss = 3 } = {}) {
+export function synthetic({ frames: nf = 40, points: np = 4000, visible = 6, cameras = 'shared', mode = 0, seed = 5, noise = 0.5, loss = 3, duplicates = 0 } = {}) {
   const r = rng(seed), f0 = 800, W = 1600, H = 1200;
   const frames = new Float64Array(7 * nf), X = new Float64Array(3 * np);
   const poses = [];
@@ -44,6 +44,8 @@ export function synthetic({ frames: nf = 40, points: np = 4000, visible = 6, cam
       const u = P[0] / P[2], v = P[1] / P[2], k = cameraParams[4 * c + 3], g = 1 + k * (u * u + v * v), f = cameraParams[4 * c];
       of.push(i); oc.push(c); op.push(j); xy.push(f * u * g + W / 2 + noise * r.n(), f * v * g + H / 2 + noise * r.n());
       if (r.u() < 0.01) xy[xy.length - 1] += 40; // a few outliers for the robust loss
+      // GLOMAP's tracks can hold a point twice in one frame (two keypoints near each other): a second observation.
+      if (duplicates && r.u() < duplicates) { of.push(i); oc.push(c); op.push(j); xy.push(xy[xy.length - 2] + 0.8 * r.n(), xy[xy.length - 1] + 0.8 * r.n()); }
     }
   }
   const p = {
@@ -92,6 +94,8 @@ export async function run(cases = [
   { frames: 12, points: 600, visible: 5, mode: 2 },
   { frames: 12, points: 600, visible: 5, loss: 0 },
   { frames: 40, points: 4000, visible: 6 },
+  { frames: 12, points: 600, visible: 5, duplicates: 0.05 },
+  { frames: 12, points: 600, visible: 5, cameras: 'per-image', duplicates: 0.05 },
 ]) {
   const out = window.__gba = { done: false, results: [] };
   try {

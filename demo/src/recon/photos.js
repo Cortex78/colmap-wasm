@@ -243,12 +243,22 @@ export async function reconstructScene(photos, { pairs: pairMode = 'exhaustive',
   const ba = build.endsWith('-jspi') && bundleAdjustment !== 'wasm' ? (bundleAdjustment === 'auto' ? 'gpu' : bundleAdjustment) : undefined;
   if (variant === 'auto' && build.endsWith('-mt')) onLog?.(`mapping on ${threads ?? navigator.hardwareConcurrency} threads`);
   let rec;
-  try {
-    rec = await reconstruct(names, features, verified, { mapper, seed, onLog, signal, variant: build, maxTracks: maxTracks ?? undefined,
-      threads: threads ?? undefined, positioningSolver: positioningSolver ?? undefined, positioningOrdering, verbose,
-      externalPositioning: external, centreSolve, pairWorkers, bundleAdjustment: ba, cameraModel });
+  // Global positioning starts from random centres (the seed), and on some inputs it collapses: every photo gets a pose
+  // but the scene shrinks to a point and the filters after bundle adjustment leave a handful of points (12 of 7,833
+  // tracks on one test set, where seeds 1 and 2 keep 7,851 and 7,870). Such a result maps again with the next seed.
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try {
+      r = await reconstruct(names, features, verified, { mapper, seed: seed + attempt, onLog, signal, variant: build, maxTracks: maxTracks ?? undefined,
+        threads: threads ?? undefined, positioningSolver: positioningSolver ?? undefined, positioningOrdering, verbose,
+        externalPositioning: external, centreSolve, pairWorkers, bundleAdjustment: ba, cameraModel });
+    }
+    catch (e) { if (e && typeof e === 'object') { e.features = found; e.memory64 = wide; } throw e; }
+    if (!rec || r.points.length > rec.points.length) rec = r;
+    const posed = rec.images.filter(im => im.registered).length;
+    if (attempt >= 2 || posed < 2 || rec.points.length >= 5 * posed) break;
+    onLog?.(`${posed} photos posed but only ${rec.points.length} points kept: global positioning collapsed; mapping again with seed ${seed + attempt + 1}`);
   }
-  catch (e) { if (e && typeof e === 'object') { e.features = found; e.memory64 = wide; } throw e; }
   onProgress?.({ stage: 'mapping', done: 1, total: 1 });
   const t3 = performance.now();
   const registered = rec.images.filter(im => im.registered).length;

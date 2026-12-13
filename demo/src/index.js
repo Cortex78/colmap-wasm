@@ -123,6 +123,8 @@ export function createTrainer({ device = null, files, preset = 'balanced', overr
     async evaluate(o = {}) { await trainer.prepare(); return app.evaluateTestPsnr(o); },
     /** export.py save_ply: the trained splats as a .ply ArrayBuffer. */
     async exportPly() { await trainer.prepare(); return app.savePly(); },
+    /** {training, viewer}: the .ply above and the same splats baked for standard viewers (data/ply.js writeViewerPly). */
+    async exportPlys() { await trainer.prepare(); return app.savePlys(); },
     /** Render one dataset camera with the current splats: Float32Array RGBA, width * height * 4. */
     async render(cameraIndex) { await trainer.prepare(); return app.pipeline.render(app.camera(cameraIndex)); },
     /** End training after the current step (the viewer's Stop: the run still finalises). */

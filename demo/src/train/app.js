@@ -11,7 +11,7 @@ import { multiplyU8ToF32 } from '../data/opencv.js';
 import { mapOrdered, defaultWorkersNumbers } from '../data/parallel.js';
 import { TargetDataset, packTarget, srgb01ToU8 } from '../data/targets.js';
 import { fitLensStrength } from '../data/lens_calibration.js';
-import { writeGaussianPly } from '../data/ply.js';
+import { writeGaussianPly, writeViewerPly } from '../data/ply.js';
 import { Runtime, KernelLibrary } from '../runtime.js';
 import { TrainingPipeline } from './pipeline.js';
 import { attachDensification } from './attach.js';
@@ -274,12 +274,16 @@ export class TrainingApplication {
 
   /** export.py save_ply: the live splats as a 3DGS .ply (write_gaussian_ply with the Mip kernel and active SH degree
    * comment when the Mip filter is on, and the lens strength comment). */
-  async savePly() {
+  async savePly() { return (await this.savePlys({ viewer: false })).training; }
+
+  /** One readback, two files: PERF-GS's training PLY and the same splats baked for standard viewers (writeViewerPly). */
+  async savePlys({ viewer = true } = {}) {
     const pipe = this.pipeline, g = await pipe.readGaussians();
     if (g.count === 0) throw new Error('ValueError: pipeline has 0 gaussians; nothing to save');
     const raster = this.config.raster;
-    return writeGaussianPly({ mean: g.means, sh0: g.colorLogits, opacity: g.opacityLogits, log_scale: g.logScales, rot_quat: g.rotQuats }, {
-      features_rest: pipe.buffers.sh ? g.featuresRest : null, filter_3d: raster.mip_enabled ? g.filter3d : null,
-      mip_kernel_size: raster.kernel_size, active_sh_degree: pipe.activeShDegree, natural_vignetting: pipe.rasterizer.naturalVignetting });
+    const splats = { mean: g.means, sh0: g.colorLogits, opacity: g.opacityLogits, log_scale: g.logScales, rot_quat: g.rotQuats };
+    const opts = { features_rest: pipe.buffers.sh ? g.featuresRest : null, filter_3d: raster.mip_enabled ? g.filter3d : null,
+      mip_kernel_size: raster.kernel_size, active_sh_degree: pipe.activeShDegree, natural_vignetting: pipe.rasterizer.naturalVignetting };
+    return { training: writeGaussianPly(splats, opts), viewer: viewer ? writeViewerPly(splats, opts) : null };
   }
 }

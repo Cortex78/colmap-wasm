@@ -173,7 +173,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--em)}
       </div>
       <div id="bar"><i></i></div>
       <div id="exportRow">
-        <button id="export" disabled>Save splats (.ply in .zip)</button>
+        <button id="export" disabled title="A .zip with the PERF-GS .ply, a _viewer.ply for SuperSplat and other viewers, and the camera model">Save splats (.ply in .zip)</button>
         <span id="msg"></span>
       </div>
     </div>
@@ -574,10 +574,10 @@ $('export').onclick = async () => {
   if (!S.downloads || !S.trainer) return;
   $('export').disabled = true;
   try {
-    msg('Writing the PLY…'); const ply = new Uint8Array(await S.trainer.exportPly());
-    msg('Packing…'); await new Promise(r => setTimeout(r, 30)); const base = `${S.name}_perfgs_${$('preset').value}`, blob = zipStore([[`${base}.ply`, ply], ...(S.recon ? Object.entries(S.recon.model).map(([n, u8]) => [`sparse/0/${n}`, u8]) : [])]);
+    msg('Writing the PLY files…'); const plys = await S.trainer.exportPlys();
+    msg('Packing…'); await new Promise(r => setTimeout(r, 30)); const base = `${S.name}_perfgs_${$('preset').value}`, blob = zipStore([[`${base}.ply`, new Uint8Array(plys.training)], [`${base}_viewer.ply`, new Uint8Array(plys.viewer)], ...(S.recon ? Object.entries(S.recon.model).map(([n, u8]) => [`sparse/0/${n}`, u8]) : [])]);
     const r = await S.downloads.save({ filename: `${base}.zip`, data: blob });
-    msg(r.status === 'saved' ? `Saved ${base}.zip (${(blob.size / 1e6).toFixed(0)} MB).` : 'Sent.');
+    msg(r.status === 'saved' ? `Saved ${base}.zip (${(blob.size / 1e6).toFixed(0)} MB): ${base}.ply for PERF-GS, ${base}_viewer.ply for SuperSplat and other viewers.` : 'Sent.');
   } catch (e) { msg(e?.code === 'declined' ? 'Not saved.' : `Not saved: ${e?.message || e}`); }
   finally { $('export').disabled = false; }
 };
